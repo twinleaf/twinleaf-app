@@ -264,17 +264,30 @@ mod direct {
     /// Reads the text of a signal graph and returns, as JSON, what an editor
     /// needs to know about it: how to colour it, what is wrong with it, the
     /// graph it describes and where each node is written. See
-    /// `twinleaf_dsp::lang::outline`. It needs no runtime and no device, and
-    /// offsets count UTF-16 code units, as a text view does.
+    /// `twinleaf_dsp::lang::outline`. It needs no runtime, and offsets count
+    /// UTF-16 code units, as a text view does.
+    ///
+    /// `streams` is what the session's sensors have to read, as the JSON of
+    /// a list of `{"route": "/0", "name": "field", "rate": 1000, "columns":
+    /// [{"name": "x", "unit": "nT"}]}`. A source then takes from its stream
+    /// whatever it does not state, so `source a = field` checks. Null, or
+    /// text that is not such a list, means there is no device to ask, and a
+    /// source must state its own rate and channels.
     ///
     /// The result is freed with `twinleaf_string_free`. Null if `text` is
     /// null or not UTF-8.
     #[no_mangle]
-    pub unsafe extern "C" fn twinleaf_spec_outline(text: *const c_char) -> *mut c_char {
+    pub unsafe extern "C" fn twinleaf_spec_outline(
+        text: *const c_char,
+        streams: *const c_char,
+    ) -> *mut c_char {
         let Some(text) = c_string(text) else {
             return std::ptr::null_mut();
         };
-        let outline = std::panic::catch_unwind(|| twinleaf_dsp::lang::outline::outline(&text));
+        let streams = c_string(streams).and_then(|json| known_streams(&json));
+        let outline = std::panic::catch_unwind(|| {
+            twinleaf_dsp::lang::outline::outline_in(&text, streams.as_ref())
+        });
         outline
             .ok()
             .and_then(|outline| serde_json::to_string(&outline).ok())
@@ -685,6 +698,54 @@ mod direct {
         CStr::from_ptr(value).to_str().ok().map(ToString::to_string)
     }
 
+    /// The streams a session's sensors have, as the app lists them for
+    /// `twinleaf_spec_outline`. None if the text is not such a list.
+    fn known_streams(json: &str) -> Option<twinleaf_dsp::lang::Streams> {
+        use twinleaf_dsp::lang::streams::{Column, Stream};
+
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            route: String,
+            name: String,
+            rate: f64,
+            #[serde(default)]
+            columns: Vec<ListedColumn>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ListedColumn {
+            name: String,
+            #[serde(default)]
+            unit: String,
+        }
+
+        let listed: Vec<Listed> = serde_json::from_str(json).ok()?;
+        listed
+            .into_iter()
+            .map(|stream| {
+                // `/0/1` is two hops, and `/` is the device at the root.
+                let route = stream
+                    .route
+                    .split('/')
+                    .filter(|hop| !hop.is_empty())
+                    .map(|hop| hop.parse::<u8>().ok())
+                    .collect::<Option<Vec<u8>>>()?;
+                Some(Stream {
+                    route,
+                    name: stream.name,
+                    rate: stream.rate,
+                    columns: stream
+                        .columns
+                        .into_iter()
+                        .map(|column| Column {
+                            name: column.name,
+                            unit: column.unit,
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
     unsafe fn json_arg(value: *const c_char) -> Option<Value> {
         let text = c_string(value)?;
         if text.is_empty() || text == "null" {
@@ -777,5 +838,104 @@ mod app_proxy_tests {
             twinleaf_runtime_destroy(second);
             assert!(!answers(), "the proxy stops with the last runtime");
         }
+    }
+}
+
+#[cfg(test)]
+mod spec_outline_tests {
+    use super::direct::{twinleaf_spec_outline, twinleaf_string_free};
+    use std::ffi::{CStr, CString};
+
+    /// The outline of `text` checked against `streams`, as the app asks for
+    /// it.
+    fn outline(text: &str, streams: Option<&str>) -> serde_json::Value {
+        let text = CString::new(text).unwrap();
+        let streams = streams.map(|streams| CString::new(streams).unwrap());
+        unsafe {
+            let json = twinleaf_spec_outline(
+                text.as_ptr(),
+                streams.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            );
+            assert!(!json.is_null());
+            let value = serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
+            twinleaf_string_free(json);
+            value
+        }
+    }
+
+    const SENSOR: &str = r#"[
+        {"route": "/0", "name": "field", "rate": 1000,
+         "columns": [{"name": "x", "unit": "nT"}, {"name": "y", "unit": "nT"}]},
+        {"route": "/0", "name": "aux", "rate": 100,
+         "columns": [{"name": "triangle", "unit": "V"}]}
+    ]"#;
+
+    #[test]
+    fn a_source_names_its_stream_and_the_sensor_says_the_rest() {
+        let text = "source a = aux.triangle\nsource b = field\nout y = a\nout z = b\n";
+        let checked = outline(text, Some(SENSOR));
+        assert_eq!(checked["ok"], true, "{checked}");
+        assert_eq!(checked["problems"].as_array().unwrap().len(), 0);
+        // Two sources and two outputs make a graph.
+        assert!(checked["nodes"].as_array().unwrap().len() >= 2);
+
+        // The editor's menus are filled from the same answer: each stream
+        // with the source that reads it, and each function with what it
+        // gives.
+        let streams = checked["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[1]["stream"], "aux");
+        assert_eq!(streams[1]["signal"], "100 Hz · 1 ch · V");
+        assert_eq!(streams[1]["all"]["text"], "\nsource aux = aux");
+        assert_eq!(
+            streams[1]["columns"][0]["one"]["text"],
+            "\nsource triangle = aux.triangle"
+        );
+        let functions = checked["functions"].as_array().unwrap();
+        let lowpass = functions
+            .iter()
+            .find(|function| function["name"] == "lowpass")
+            .unwrap();
+        assert_eq!(lowpass["usage"], "lowpass(f, order = 4, phase = causal)");
+        assert_eq!(lowpass["gives"], "Butterworth low-pass");
+        assert_eq!(lowpass["piped"], true);
+        // A source offers outputs that begin with it.
+        let source = &checked["nodes"][0];
+        assert_eq!(source["kind"], "source");
+        assert!(source["starts"].as_array().unwrap().len() > 3);
+        assert!(source["start"].is_number());
+        // With no sensor there are no streams to offer, and the functions
+        // are listed all the same.
+        let alone_streams = outline(text, None);
+        assert_eq!(alone_streams["streams"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            alone_streams["functions"].as_array().unwrap().len(),
+            functions.len()
+        );
+
+        // With no sensor to ask, the same text has nothing to go on.
+        let alone = outline(text, None);
+        assert_eq!(alone["ok"], false);
+
+        // A stream the sensor does not have is said, with what it has.
+        let wrong = outline("source a = axu\nout y = a\n", Some(SENSOR));
+        assert_eq!(wrong["ok"], false);
+        let said = wrong["problems"].to_string();
+        assert!(said.contains("there is no stream `axu` here"), "{said}");
+    }
+
+    #[test]
+    fn streams_that_cannot_be_read_are_no_streams() {
+        // Not a list, so there is nothing to ask, and a source that states
+        // everything still checks.
+        let stated = "source a = /0/field @rate(1000) @channels(x)\nout y = a\n";
+        assert_eq!(outline(stated, Some("{}"))["ok"], true);
+        assert_eq!(outline(stated, None)["ok"], true);
+        // A device at the root has no hops.
+        let root = r#"[{"route": "/", "name": "field", "rate": 10, "columns": [{"name": "x"}]}]"#;
+        assert_eq!(
+            outline("source a = field\nout y = a\n", Some(root))["ok"],
+            true
+        );
     }
 }

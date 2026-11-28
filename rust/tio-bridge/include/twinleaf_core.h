@@ -99,9 +99,16 @@ void twinleaf_runtime_call_rpc_value(
 /* What an editor needs to know about the text of a signal graph, as JSON:
    how to colour it, what is wrong with it, the graph it describes and where
    each node is written. Needs no runtime. Offsets count UTF-16 code units.
+
+   streams is what the session's sensors have to read, as the JSON of a list
+   of {"route": "/0", "name": "field", "rate": 1000, "columns": [{"name":
+   "x", "unit": "nT"}]}. A source then takes from its stream whatever it
+   does not state, so `source a = field` checks. Null means there is no
+   device to ask, and a source must state its own rate and channels.
+
    Free the result with twinleaf_string_free. Null if text is null or not
    UTF-8. */
-char *twinleaf_spec_outline(const char *text);
+char *twinleaf_spec_outline(const char *text, const char *streams);
 void twinleaf_string_free(char *text);
 
 #ifdef __cplusplus

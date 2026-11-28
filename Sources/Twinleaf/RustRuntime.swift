@@ -74,7 +74,7 @@ private typealias RuntimeCallRpcValueFn = @convention(c) (
     UnsafeRawPointer?
 ) -> Void
 
-private typealias SpecOutlineFn = @convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+private typealias SpecOutlineFn = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 private typealias StringFreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
 private struct RuntimeRpcArgument {
@@ -183,7 +183,10 @@ private func twinleaf_runtime_perform_upgrade(
 )
 
 @_silgen_name("twinleaf_spec_outline")
-private func twinleaf_spec_outline(_ text: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+private func twinleaf_spec_outline(
+    _ text: UnsafePointer<CChar>?,
+    _ streams: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("twinleaf_string_free")
 private func twinleaf_string_free(_ text: UnsafeMutablePointer<CChar>?)
@@ -533,9 +536,22 @@ final class RustRuntime {
     /// of `twinleaf_dsp::lang::outline::Outline`: how to colour it, what is wrong
     /// with it, the graph it describes and where each node is written. Nil
     /// where the Rust core is not available.
-    static func specOutlineJSON(_ text: String) -> Data? {
-        guard let functions = specFunctions,
-              let pointer = text.withCString({ functions.outline($0) }) else {
+    ///
+    /// `streams` is the JSON list of the streams there are to read. With it,
+    /// a source takes from its stream whatever it does not state. Without
+    /// it there is no device to ask, and a source states its own rate and
+    /// channels.
+    static func specOutlineJSON(_ text: String, streams: String? = nil) -> Data? {
+        guard let functions = specFunctions else {
+            return nil
+        }
+        let pointer = text.withCString { text in
+            guard let streams else {
+                return functions.outline(text, nil)
+            }
+            return streams.withCString { functions.outline(text, $0) }
+        }
+        guard let pointer else {
             return nil
         }
         defer { functions.free(pointer) }

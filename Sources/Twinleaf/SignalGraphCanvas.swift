@@ -336,10 +336,10 @@ private struct SignalGraphNodeActions: View {
     let node: SignalGraphOutline.Node
 
     var body: some View {
-        if !node.stages.isEmpty {
-            Menu("Add Stage After") {
-                ForEach(node.stages) { stage in
-                    Button(stage.text.trimmingCharacters(in: CharacterSet(charactersIn: " |"))) {
+        if !node.offered.isEmpty {
+            Menu(node.startsOutput ? "New Output" : "Add Stage After") {
+                ForEach(node.offered) { stage in
+                    Button(stage.call) {
                         model.append(stage, after: node)
                     }
                 }
@@ -375,15 +375,15 @@ private struct SignalGraphNodeInspector: View {
                     .truncationMode(.tail)
             }
             Spacer(minLength: 8)
-            if !node.stages.isEmpty {
+            if !node.offered.isEmpty {
                 Menu {
-                    ForEach(node.stages) { stage in
-                        Button(stage.text.trimmingCharacters(in: CharacterSet(charactersIn: " |"))) {
+                    ForEach(node.offered) { stage in
+                        Button(stage.call) {
                             model.append(stage, after: node)
                         }
                     }
                 } label: {
-                    Label("Add Stage", systemImage: "plus")
+                    Label(node.startsOutput ? "New Output" : "Add Stage", systemImage: "plus")
                 }
                 .fixedSize()
             }

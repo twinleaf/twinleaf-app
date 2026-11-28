@@ -59,12 +59,83 @@ struct SignalGraphOutline: Decodable, Equatable {
         var isError: Bool { severity == "error" }
     }
 
-    /// A stage that may be piped on after a node, written out.
+    /// A stage that may be piped on after a node, written out. For a
+    /// source it is a whole output that begins with the source.
     struct Stage: Decodable, Equatable, Identifiable {
         var function: String
         var text: String
 
         var id: String { function }
+
+        /// The call itself, such as `lowpass(50 Hz)`, without the pipe or
+        /// the definition ahead of it.
+        var call: String {
+            let text = text as NSString
+            let lead = text.range(of: function, options: .backwards).location
+            return text.substring(from: lead == NSNotFound ? 0 : lead)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    /// Text to put into the spec, which defines something on a line of
+    /// its own.
+    struct Insert: Decodable, Equatable {
+        var at: Int
+        var text: String
+        /// The name it defines, where that stands once the text is in.
+        var name: Span
+
+        /// The definition alone, such as `source aux = aux`.
+        var written: String {
+            text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        /// What the definition reads, as it is written: `aux`, or
+        /// `aux.triangle`.
+        var reference: String {
+            written.components(separatedBy: " = ").last ?? written
+        }
+    }
+
+    /// A stream there is to read, with the definitions that make it a
+    /// source.
+    struct Readable: Decodable, Equatable, Identifiable {
+        struct Column: Decodable, Equatable, Identifiable {
+            var name: String
+            var unit: String
+            /// The definition that reads this column alone.
+            var one: Insert
+
+            var id: String { name }
+        }
+
+        /// How a source names it: its name, or its path where several
+        /// sensors have a stream of that name.
+        var stream: String
+        /// Where its sensor is, as `/0`.
+        var route: String
+        /// It in words, such as `500 Hz · 2 ch · V`.
+        var signal: String
+        /// The definition that reads every column of it.
+        var all: Insert
+        var columns: [Column]
+
+        var id: String { "\(route) \(stream)" }
+    }
+
+    /// A function the text may call.
+    struct Callable: Decodable, Equatable, Identifiable {
+        var name: String
+        /// How a call is written, defaults included.
+        var usage: String
+        /// What it gives, in a few words.
+        var gives: String
+        /// Whether it is piped onto one signal. The rest join several.
+        var piped: Bool
+        /// Whether a running graph can run it.
+        var live: Bool
+
+        var id: String { name }
     }
 
     struct Node: Decodable, Equatable, Identifiable {
@@ -88,6 +159,24 @@ struct SignalGraphOutline: Decodable, Equatable {
         /// Where a stage may be piped on after it.
         var append: Int?
         var stages: [Stage]
+        /// Where an output that begins with it goes. Only a source has
+        /// one, since nothing is piped onto a source where it is defined.
+        var start: Int?
+        /// The outputs that may be started there, each a whole definition.
+        var starts: [Stage]
+
+        /// What can be added from this node: stages piped on after it,
+        /// or for a source, outputs that begin with it.
+        var offered: [Stage] { stages.isEmpty ? starts : stages }
+
+        /// Whether what it offers is a new output and not a stage piped on.
+        var startsOutput: Bool { stages.isEmpty && !starts.isEmpty }
+
+        /// What to call it where a line names it: its own name if the text
+        /// gives it one, and otherwise how it is written.
+        var label: String {
+            name ?? (detail.isEmpty ? title : "\(title)(\(detail))")
+        }
     }
 
     struct Param: Decodable, Equatable, Identifiable {
@@ -108,16 +197,64 @@ struct SignalGraphOutline: Decodable, Equatable {
     var problems: [Problem]
     var nodes: [Node]
     var params: [Param]
+    /// The streams there are to read. Empty with no sensor to ask.
+    var streams: [Readable]
+    /// Every function the text may call.
+    var functions: [Callable]
 
-    static let empty = SignalGraphOutline(ok: true, marks: [], problems: [], nodes: [], params: [])
+    static let empty = SignalGraphOutline(
+        ok: true, marks: [], problems: [], nodes: [], params: [], streams: [], functions: []
+    )
 
-    /// Reads `text`. Empty where the Rust core is not there to read it.
-    static func read(_ text: String) -> SignalGraphOutline {
-        guard let json = RustRuntime.specOutlineJSON(text),
+    /// Reads `text` against the streams there are to read, so that a source
+    /// need only name its stream. With none given there is no device to
+    /// ask, and a source states its own rate and channels. Empty where the
+    /// Rust core is not there to read it.
+    static func read(_ text: String, streams: [KnownStream]? = nil) -> SignalGraphOutline {
+        let listed = streams
+            .flatMap { try? JSONEncoder().encode($0) }
+            .flatMap { String(data: $0, encoding: .utf8) }
+        guard let json = RustRuntime.specOutlineJSON(text, streams: listed),
               let outline = try? JSONDecoder().decode(SignalGraphOutline.self, from: json) else {
             return .empty
         }
         return outline
+    }
+
+    /// A stream a source may name, as its sensor describes it.
+    struct KnownStream: Encodable, Hashable {
+        struct Column: Encodable, Hashable {
+            var name: String
+            var unit: String
+        }
+
+        /// Where the sensor is, as `/0`.
+        var route: String
+        var name: String
+        /// Samples per second.
+        var rate: Double
+        var columns: [Column]
+    }
+
+    /// The streams of `devices` that a graph may read, leaving out the
+    /// device at `graphRoute`, which is the graph's own outputs. Nil when
+    /// there are none, as before a sensor has described itself.
+    static func knownStreams(of devices: [DeviceInfo], besides graphRoute: String?) -> [KnownStream]? {
+        let streams = devices
+            .filter { $0.route != graphRoute }
+            .flatMap { device in
+                device.streams
+                    .filter { $0.effectiveSamplingRate > 0 && !$0.columns.isEmpty }
+                    .map { stream in
+                        KnownStream(
+                            route: device.route,
+                            name: stream.name,
+                            rate: stream.effectiveSamplingRate,
+                            columns: stream.columns.map { .init(name: $0.name, unit: $0.units) }
+                        )
+                    }
+            }
+        return streams.isEmpty ? nil : streams
     }
 
     /// The node a caret or a selection is in: the smallest whose own text
@@ -218,7 +355,10 @@ final class SignalGraphEditorModel: ObservableObject {
         self.bridge = bridge
         let text = bridge.signalGraph?.text ?? Self.starterText(for: bridge.devices)
         self.text = text
-        let outline = SignalGraphOutline.read(text)
+        let outline = SignalGraphOutline.read(
+            text,
+            streams: SignalGraphOutline.knownStreams(of: bridge.devices, besides: bridge.signalGraphRoute)
+        )
         self.outline = outline
         drawn = outline
         // What the graph says arrives when it will, after the text that
@@ -232,6 +372,12 @@ final class SignalGraphEditorModel: ObservableObject {
     /// errors.
     var drawnIsStale: Bool {
         !outline.ok
+    }
+
+    /// The sensors' streams, which is where a source finds the rate,
+    /// channels and units it does not state.
+    private var knownStreams: [SignalGraphOutline.KnownStream]? {
+        SignalGraphOutline.knownStreams(of: bridge.devices, besides: bridge.signalGraphRoute)
     }
 
     var selectedNode: SignalGraphOutline.Node? {
@@ -264,7 +410,7 @@ final class SignalGraphEditorModel: ObservableObject {
     func textDidChange(_ newText: String) {
         guard newText != text else { return }
         text = newText
-        outline = SignalGraphOutline.read(newText)
+        outline = SignalGraphOutline.read(newText, streams: knownStreams)
         if outline.ok {
             drawn = outline
         }
@@ -307,7 +453,7 @@ final class SignalGraphEditorModel: ObservableObject {
     private func load(_ newText: String) {
         guard newText != text else { return }
         text = newText
-        outline = SignalGraphOutline.read(newText)
+        outline = SignalGraphOutline.read(newText, streams: knownStreams)
         drawn = outline
         selectedNodeID = nil
         port?.setText(newText)
@@ -361,20 +507,49 @@ final class SignalGraphEditorModel: ObservableObject {
         scheduleApply(after: .milliseconds(40))
     }
 
-    /// Pipes a stage on after a node by inserting its text there.
+    /// Pipes a stage on after a node by inserting its text there. A source
+    /// has nowhere to pipe one, so for a source the text is a whole output
+    /// that begins with it, and goes at the end.
     func append(_ stage: SignalGraphOutline.Stage, after node: SignalGraphOutline.Node) {
-        guard let at = node.append else { return }
-        // The stage's text opens with its pipe. Select the call after it,
-        // which is what there is to edit next.
-        let lead = (stage.text as NSString).range(of: stage.function).location
+        guard let at = node.append ?? node.start else { return }
+        // The text opens with a pipe, or with the output's definition.
+        // Select the call that ends it, which is what there is to edit next.
+        let lead = (stage.text as NSString).range(of: stage.function, options: .backwards).location
         let call = NSRange(
             location: at + (lead == NSNotFound ? 0 : lead),
-            length: (stage.text as NSString).length - (lead == NSNotFound ? 0 : lead)
+            length: (stage.call as NSString).length
         )
         splice(NSRange(location: at, length: 0), with: stage.text, selecting: call)
         selectedNodeID = outline.node(at: call)?.id
         port?.restyle()
         scheduleApply(after: .milliseconds(40))
+    }
+
+    /// Puts a definition into the text, and selects the name it was given
+    /// so that it can be typed over.
+    func insert(_ definition: SignalGraphOutline.Insert) {
+        let name = definition.name.nsRange
+        splice(NSRange(location: definition.at, length: 0), with: definition.text, selecting: name)
+        selectedNodeID = outline.node(at: name)?.id
+        port?.restyle()
+        scheduleApply(after: .milliseconds(40))
+    }
+
+    /// The node a function chosen from the toolbar is added to: the one
+    /// selected, if anything can be added there, and otherwise the end of
+    /// the last pipeline written, or failing that the last source.
+    var stageTarget: SignalGraphOutline.Node? {
+        guard outline.ok else { return nil }
+        if let selected = selectedNode, !selected.offered.isEmpty {
+            return selected
+        }
+        let piped = outline.nodes.filter { !$0.stages.isEmpty }
+        let last = piped.compactMap(\.append).max()
+        // An output and the stage that ends it share a place. The output
+        // is the one with a name to go by.
+        return piped.last { $0.append == last && $0.kind == "output" }
+            ?? piped.last { $0.append == last }
+            ?? outline.nodes.last { !$0.starts.isEmpty }
     }
 
     // MARK: The running graph
@@ -485,34 +660,28 @@ final class SignalGraphEditorModel: ObservableObject {
     }
 
     /// A text to begin from when the session has no graph: its first stream
-    /// as a source, and one output.
+    /// as a source, and one output. The source names its stream and no more,
+    /// since the sensor says the rest. It carries no comments: the toolbar
+    /// says what there is to read and to call.
     static func starterText(for devices: [DeviceInfo]) -> String {
-        let header = """
-        # A signal graph computes new streams from this session's sensors.
-        # Each `out` becomes a stream on one more device, and each `param`
-        # a setting on it.
-
-        """
         let plain = /[A-Za-z_][A-Za-z0-9_]*/
         for device in devices {
             for stream in device.streams {
-                let names = stream.columns.map(\.name)
-                guard !names.isEmpty,
-                      names.allSatisfy({ $0.wholeMatch(of: plain) != nil }),
+                guard !stream.columns.isEmpty,
                       stream.name.wholeMatch(of: plain) != nil,
                       stream.effectiveSamplingRate > 0 else {
                     continue
                 }
-                let rate = written(stream.effectiveSamplingRate)
-                var source = "source a = \(device.route)/\(stream.name) @rate(\(rate)) @channels(\(names.joined(separator: ", ")))"
-                let units = Set(stream.columns.map(\.units))
-                if units.count == 1, let unit = units.first, !unit.isEmpty {
-                    source += " @unit(\(unit))"
-                }
+                // By its name where one sensor has a stream of that name,
+                // and by its path where several do.
+                let shared = devices.filter { other in
+                    other.streams.contains { $0.name == stream.name }
+                }.count > 1
+                let route = device.route == "/" ? "" : device.route
+                let named = shared ? "\(route)/\(stream.name)" : stream.name
                 let edge = written(max(stream.effectiveSamplingRate / 20, 0.001))
-                return header + """
-
-                \(source)
+                return """
+                source a = \(named)
 
                 param edge : Hz = \(edge) [\(written(stream.effectiveSamplingRate / 1000)) .. \(written(stream.effectiveSamplingRate / 2.5))]
 
@@ -521,8 +690,9 @@ final class SignalGraphEditorModel: ObservableObject {
                 """
             }
         }
-        return header + """
-
+        // No sensor has described a stream, so there is nothing to ask and
+        // the source says what it reads.
+        return """
         source a = /0/field @rate(1000) @channels(x, y, z) @unit(nT)
 
         param edge : Hz = 50 [1 .. 400]
@@ -629,6 +799,9 @@ struct SignalGraphEditorView: View {
                 .toolbar {
                     SignalGraphEditorToolbar(
                         model: model,
+                        // Where there is room, the menus that say what
+                        // there is to add are spelt out.
+                        titled: horizontalSizeClass != .compact,
                         showingOpenPanel: $showingOpenPanel,
                         showingSavePanel: $showingSavePanel
                     )
@@ -745,10 +918,23 @@ struct SignalGraphTextFile: FileDocument {
 
 private struct SignalGraphEditorToolbar: ToolbarContent {
     @ObservedObject var model: SignalGraphEditorModel
+    /// Whether the menus of what there is to add show their names.
+    let titled: Bool
     @Binding var showingOpenPanel: Bool
     @Binding var showingSavePanel: Bool
 
+    #if os(macOS)
+    private let leading = ToolbarItemPlacement.navigation
+    #else
+    private let leading = ToolbarItemPlacement.topBarLeading
+    #endif
+
     var body: some ToolbarContent {
+        // What there is to build a graph from, where it is seen first.
+        ToolbarItemGroup(placement: leading) {
+            SignalGraphSourcesMenu(model: model, titled: titled)
+            SignalGraphFunctionsMenu(model: model, titled: titled)
+        }
         ToolbarItem(placement: .principal) {
             SignalGraphLinkBadge(model: model)
         }
@@ -782,6 +968,127 @@ private struct SignalGraphEditorToolbar: ToolbarContent {
             } label: {
                 Label("File", systemImage: "doc")
             }
+        }
+    }
+}
+
+/// The sensors' streams, each with its columns. Choosing one writes the
+/// source that reads it.
+///
+/// The list is flat, a section to a stream. A menu within the menu would
+/// be tidier, but the model publishes whenever the session logs, which
+/// rebuilds an open menu, and a submenu that is rebuilt while it is open
+/// no longer acts when one of its items is chosen.
+private struct SignalGraphSourcesMenu: View {
+    @ObservedObject var model: SignalGraphEditorModel
+    let titled: Bool
+
+    var body: some View {
+        let streams = model.outline.streams
+        let sensors = Set(streams.map(\.route)).count
+        Menu {
+            if streams.isEmpty {
+                Section("No sensor has described its streams") {}
+            }
+            ForEach(streams) { stream in
+                // The sensor is named only where there is more than one.
+                Section(sensors > 1 ? "Sensor \(stream.route) · \(stream.signal)" : stream.signal) {
+                    Button {
+                        model.insert(stream.all)
+                    } label: {
+                        Text(stream.stream)
+                        Text(stream.columns.count == 1 ? "The whole stream" : "All \(stream.columns.count) columns")
+                    }
+                    ForEach(stream.columns) { column in
+                        Button {
+                            model.insert(column.one)
+                        } label: {
+                            Text(column.one.reference)
+                            Text(column.unit.isEmpty ? "One column" : "One column, in \(column.unit)")
+                        }
+                    }
+                }
+            }
+        } label: {
+            SignalGraphToolbarMenuLabel(title: "Sources", systemImage: "waveform", titled: titled)
+        }
+        .help("Read one of the sensors' streams, or one column of it")
+    }
+}
+
+/// The functions there are. Those that can be piped onto the node at hand
+/// are written to suit it, and choosing one puts it in. The rest are listed
+/// as they are called, to be written in the text.
+private struct SignalGraphFunctionsMenu: View {
+    @ObservedObject var model: SignalGraphEditorModel
+    let titled: Bool
+
+    var body: some View {
+        let functions = model.outline.functions
+        let target = model.stageTarget
+        let offered = target?.offered ?? []
+        let rest = functions.filter { function in
+            !offered.contains { $0.function == function.name }
+        }
+        Menu {
+            if let target, !offered.isEmpty {
+                Section(target.startsOutput ? "New Output from \(target.label)" : "Pipe onto \(target.label)") {
+                    ForEach(offered) { stage in
+                        Button {
+                            model.append(stage, after: target)
+                        } label: {
+                            Text(stage.call)
+                            Text(functions.first { $0.name == stage.function }?.gives ?? "")
+                        }
+                    }
+                }
+            }
+            if !rest.isEmpty {
+                Section(restTitle(offering: !offered.isEmpty)) {
+                    ForEach(rest) { function in
+                        Button {} label: {
+                            Text(function.usage)
+                            Text(function.live ? function.gives : "\(function.gives). Over a recording.")
+                        }
+                        .disabled(true)
+                    }
+                }
+            }
+        } label: {
+            SignalGraphToolbarMenuLabel(title: "Functions", systemImage: "function", titled: titled)
+        }
+        .help("Pipe a function onto the selected node, or see what there is to call")
+    }
+
+    /// What heads the functions that are only listed: why none can be put
+    /// in, where none can.
+    private func restTitle(offering: Bool) -> String {
+        if offering {
+            return "Written in the Text"
+        }
+        return model.outline.ok
+            ? "Add a Source to Pipe a Function Onto"
+            : "Functions, Once the Text Checks"
+    }
+}
+
+/// A toolbar menu's symbol, with its name beside it where there is room.
+/// A bar shows a label's symbol alone whatever its style, so the two are
+/// set side by side here.
+private struct SignalGraphToolbarMenuLabel: View {
+    let title: String
+    let systemImage: String
+    let titled: Bool
+
+    var body: some View {
+        if titled {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                Text(title)
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            Label(title, systemImage: systemImage)
         }
     }
 }

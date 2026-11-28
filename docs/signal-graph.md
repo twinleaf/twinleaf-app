@@ -422,9 +422,14 @@ The grammar the parser accepts is written out at the top of
   loosest, so `a - b | f()` filters the difference. A stage cannot be followed
   by an operator without parentheses.
 - **Definitions come before their uses**, so a spec cannot describe a cycle.
-- **Attributes carry the types offline.** Checked without a device, a source
-  states its own `@rate(…)`, `@channels(…)` and `@unit(…)`. The spec above
-  needs them until `--mount` exists; `examples/gradiometer.tsl` has them.
+- **A source takes its types from its stream.** `source a = field` is every
+  column of the stream `field`, `source x = field.x` is one of them, and a
+  path, `/1/field`, says which sensor where two have a stream of that name.
+  The rate, the columns and their units are the sensor's own. What a source
+  does state stands: `@rate(…)`, `@channels(…)` and `@unit(…)` are still
+  read, and a source that states its rate and channels checks with no
+  device at all, as `examples/gradiometer.tsl` does. See "Sources named for
+  their streams" under §18.
 - **A path is one run of text.** Its parts touch, and a segment may contain
   dots, as `ColumnFilter` allows (`/0/vector/sync.vco.x`). Selecting from a
   path written inline takes parentheses.
@@ -1358,6 +1363,81 @@ should be at every timestamp.
   from a graph; it draws the spectrum of any stream itself. Stages with
   look-ahead still lose their last samples when a run is closed. `detrend`
   has no window, and so no live form.
+
+### Sources named for their streams
+
+- **The checker is handed the streams.** `lang::Streams` lists what there is
+  to read: each stream's route, name, rate, and columns with their units.
+  `lang::analyze_in` checks a text against it, and a source takes from its
+  stream whatever it does not state. With no list there is no device to
+  ask, and a source must state its rate and channels, as before. Nothing
+  about a source that states everything changed.
+- **Two ways to write one.** A path, `/0/field` or `/0/field/x`, as before
+  but now enough on its own. Or the stream's name, `field` or `field.x`,
+  which is looked up among the sensors. A name two sensors share is an
+  error that offers both paths (`E0305`), a stream no sensor has is one
+  that lists what there is (`E0304`), and a column the stream lacks is
+  `E0420` with the columns it has. A column's name may have dots, so
+  everything after the stream's name is the column.
+- **Each host says what its streams are.** `run` reads them from the
+  recording before it checks the spec, and `check` and `graph` take
+  `--log` to do the same. A served graph has no sensor to ask when it
+  starts, so `Session` notes each stream from the first batch that shows it
+  and checks the text against what it has seen. A text that names a stream
+  not seen yet is held: it is the session's text, its params are there to
+  set, and nothing runs. It is checked again as each stream appears, and
+  starts on the batch that completes it, which is the batch a text that
+  states everything starts on, so the two make the same samples
+  (`tests/session.rs`). What only then turns out to be wrong goes to the
+  graph's log, once. A stream that changes rate has the text checked again
+  rather than refused.
+- **A running graph refuses what a waiting one takes.** Replacing the text
+  of a running graph with one that names an unseen stream is refused, with
+  what there is, since the streams are known by then. Before anything runs
+  the same text is taken and held, because the stream may only be late.
+- **The editor asks with the session's streams.** `twinleaf_spec_outline`
+  takes them as JSON, from the devices the app already lists, leaving out
+  the graph's own outputs. So a misspelt stream or column is underlined as
+  it is typed, and the starter text is `source a = field` with no
+  attributes and no comments.
+- **The toolbar says what there is.** Two menus sit at the editor's leading
+  edge, each with its name beside its symbol where there is room. Sources
+  lists each sensor's streams, a section to a stream headed by its rate,
+  channels and unit, with the stream itself and then each of its columns
+  as they are written, `aux` and `aux.triangle`. Choosing one writes its
+  `source` line under the last source, named for what it reads, and
+  selects the name so that it can be typed over. The list is flat because
+  a submenu did not hold up: the model publishes whenever the session
+  logs, an open menu is rebuilt, and a submenu rebuilt while open no
+  longer acts when an item is chosen. Functions lists every function with
+  what it gives. Those that can be piped onto the node at hand, which is
+  the one selected or else the end of the last pipeline, are written to
+  suit its rate and are put in when chosen. Nothing is piped onto a source
+  where it is defined, so for a source each begins a new output, such as
+  `out aux_lowpass = aux | lowpass(2 Hz)`, and the canvas offers the same
+  from a source's own menu. The functions that join several signals or
+  need a whole recording are listed as they are called, to be written by
+  hand.
+- **Each choice is a splice the front end wrote.** The outline gained
+  `streams`, `functions`, and on a source `start` and `starts`. A new
+  name is counted up until nothing has it, and a stream or column is
+  offered by its name where that can be written and by its path where it
+  cannot. `tests/streams.rs` puts every offer into the text and checks
+  what results. The length of a vector is offered only where the channels
+  share a unit, since it is refused where they do not.
+- **Not done.** A stream's name is not in scope on its own, so `out y =
+  field | lowpass(10)` still wants a `source`. A group of columns cannot be
+  taken by its prefix, as `imu.accel` for `accel.x`, `accel.y`, `accel.z`.
+  A rate or a unit stated on a source is compared with its stream when the
+  graph binds it, as before, and not yet when the text is checked. A text
+  put to a running graph just after it starts can name a slow stream the
+  graph has not seen and be refused, where waiting would have served.
+- **How it was checked.** By hand in the iPad simulator against `tio
+  simulate`: the starter text, `aux.triangle` typed in, a source chosen
+  from Sources, an output started from it and a stage piped on from
+  Functions, each with no graph running and with one running. The Mac
+  build compiles and was not driven. Two sensors with a stream of one name
+  were tried in tests only.
 
 ### Graph retention is not the display window
 
