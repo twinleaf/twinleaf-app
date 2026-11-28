@@ -2522,6 +2522,29 @@ struct DocumentWindowContent: View, @MainActor Equatable {
                 ? "Add another graph"
                 : "Maximum of \(BridgeClient.maxPlotPaneCount) graphs")
 
+            // The editor of this document's signal graph, which computes
+            // new streams from the sensors'. Tinted while one is running.
+            Button {
+                SignalGraphEditorOpener.request(for: bridge, window: windowObjectID)
+            } label: {
+                // The bar draws every glyph in one colour, so a running graph
+                // is told by its filled dots as well as by the tint.
+                Label(
+                    "Signal Graph",
+                    systemImage: bridge.signalGraphRoute == nil
+                        ? "point.3.connected.trianglepath.dotted"
+                        : "point.3.filled.connected.trianglepath.dotted"
+                )
+            }
+            .labelStyle(.iconOnly)
+            .tint(bridge.signalGraphRoute == nil ? nil : Color.accentColor)
+            .disabled(bridge.isInspectionMode)
+            .help(bridge.isInspectionMode
+                ? "A saved log has no sensors to compute from"
+                : (bridge.signalGraphRoute == nil
+                    ? "Compute new streams from the sensors with a signal graph"
+                    : "Edit the signal graph that is running"))
+
             Button {
                 bridge.togglePlotPaused()
             } label: {
@@ -2598,7 +2621,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
                 }
                 if !bridge.isInspectionMode {
                     Button {
-                        NotificationCenter.default.post(name: .editSignalGraph, object: nil)
+                        SignalGraphEditorOpener.request(for: bridge, window: windowObjectID)
                     } label: {
                         Label("Edit Signal Graph", systemImage: "point.3.connected.trianglepath.dotted")
                     }

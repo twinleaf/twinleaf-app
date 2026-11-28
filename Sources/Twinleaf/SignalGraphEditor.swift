@@ -328,14 +328,6 @@ final class SignalGraphEditorModel: ObservableObject {
     @Published private(set) var link: Link = .offline
     /// The text the graph is running, as last read from it or put to it.
     @Published private(set) var runningText: String?
-    /// Whether a text that checks is put to the graph as it is typed.
-    @Published var appliesAsYouType = true {
-        didSet {
-            if appliesAsYouType {
-                scheduleApply(after: .milliseconds(50))
-            }
-        }
-    }
 
     let bridge: BridgeClient
     weak var port: SignalGraphTextPort?
@@ -353,7 +345,11 @@ final class SignalGraphEditorModel: ObservableObject {
 
     init(bridge: BridgeClient) {
         self.bridge = bridge
-        let text = bridge.signalGraph?.text ?? Self.starterText(for: bridge.devices)
+        // What is running, or what was last written here and not run, or
+        // failing both a text to begin from.
+        let text = bridge.signalGraph?.text
+            ?? bridge.signalGraphDraft
+            ?? Self.starterText(for: bridge.devices)
         self.text = text
         let outline = SignalGraphOutline.read(
             text,
@@ -410,6 +406,9 @@ final class SignalGraphEditorModel: ObservableObject {
     func textDidChange(_ newText: String) {
         guard newText != text else { return }
         text = newText
+        // Kept with the session, so that a text that is not running is
+        // still here when the editor is opened again.
+        bridge.signalGraphDraft = newText
         outline = SignalGraphOutline.read(newText, streams: knownStreams)
         if outline.ok {
             drawn = outline
@@ -453,6 +452,7 @@ final class SignalGraphEditorModel: ObservableObject {
     private func load(_ newText: String) {
         guard newText != text else { return }
         text = newText
+        bridge.signalGraphDraft = newText
         outline = SignalGraphOutline.read(newText, streams: knownStreams)
         drawn = outline
         selectedNodeID = nil
@@ -594,8 +594,9 @@ final class SignalGraphEditorModel: ObservableObject {
         scheduleApply(after: .milliseconds(50))
     }
 
-    /// Puts the text to the graph now, or starts a graph with it when the
-    /// session has none.
+    /// Starts a graph with the text when the session has none. One that is
+    /// running is given each text that checks as it is written, and needs
+    /// no telling.
     func run() {
         applyTask?.cancel()
         guard route != nil else {
@@ -606,6 +607,14 @@ final class SignalGraphEditorModel: ObservableObject {
         Task { await apply() }
     }
 
+    /// Stops the graph. Its outputs go, and the text stays here to be run
+    /// again.
+    func stop() {
+        applyTask?.cancel()
+        bridge.signalGraphDraft = text
+        bridge.setSignalGraph(nil)
+    }
+
     private func noteEdited() {
         guard route != nil, !isApplying else { return }
         link = hasChanges ? .edited : .running
@@ -613,7 +622,7 @@ final class SignalGraphEditorModel: ObservableObject {
 
     private func scheduleApply(after delay: Duration) {
         applyTask?.cancel()
-        guard appliesAsYouType, route != nil else { return }
+        guard route != nil else { return }
         applyTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
@@ -746,11 +755,31 @@ struct SignalGraphEditorOpener: View {
     @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
     @State private var showingSheet = false
 
+    private static let sessionKey = "TwinleafSignalGraphSession"
+
+    /// Asks for the editor of one document's signal graph, as a button in
+    /// that document's window does. The menu bar asks by window, and where
+    /// windows have no such name every document would answer, so the
+    /// document is named too.
+    @MainActor
+    static func request(for bridge: BridgeClient, window: ObjectIdentifier?) {
+        NotificationCenter.default.post(
+            name: .editSignalGraph,
+            object: window,
+            userInfo: [sessionKey: bridge.sessionID]
+        )
+    }
+
     var body: some View {
-        Color.clear
+        documentSceneNote
             .onReceive(NotificationCenter.default.publisher(for: .editSignalGraph)) { notification in
+                if let asked = notification.userInfo?[Self.sessionKey] as? UUID {
+                    guard asked == bridge.sessionID else { return }
+                } else {
+                    guard receives(notification) else { return }
+                }
                 // A recording being inspected has no sensors to compute from.
-                guard receives(notification), !bridge.isInspectionMode else { return }
+                guard !bridge.isInspectionMode else { return }
                 if supportsMultipleWindows {
                     openWindow(value: SignalGraphEditorDescriptor(sessionID: bridge.sessionID))
                 } else {
@@ -763,7 +792,76 @@ struct SignalGraphEditorOpener: View {
                 }
             }
     }
+
+    /// Notes which scene shows the document, where the editor's window
+    /// covers it and has to be able to hand the screen back.
+    @ViewBuilder
+    private var documentSceneNote: some View {
+        #if os(iOS)
+        DocumentSceneNote(sessionID: bridge.sessionID)
+        #else
+        Color.clear
+        #endif
+    }
 }
+
+#if os(iOS)
+/// The scene each document is shown in. On iPad an editor in a window of
+/// its own may fill the screen, and goes back to its document through this.
+@MainActor
+enum DocumentScenes {
+    /// By session, the persistent identifier of the scene's session.
+    private static var scenes: [UUID: String] = [:]
+
+    static func note(_ scene: UIWindowScene, for sessionID: UUID) {
+        scenes[sessionID] = scene.session.persistentIdentifier
+    }
+
+    /// Brings the document's window to the front. False if it has none
+    /// that is still open.
+    static func activate(for sessionID: UUID) -> Bool {
+        guard let identifier = scenes[sessionID],
+              let session = UIApplication.shared.openSessions.first(where: {
+                  $0.persistentIdentifier == identifier
+              }) else {
+            return false
+        }
+        UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: session))
+        return true
+    }
+}
+
+/// Sits in a document's window and says which scene that is.
+private struct DocumentSceneNote: UIViewRepresentable {
+    let sessionID: UUID
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.sessionID = sessionID
+        probe.isUserInteractionEnabled = false
+        return probe
+    }
+
+    func updateUIView(_ probe: Probe, context: Context) {
+        probe.sessionID = sessionID
+        probe.note()
+    }
+
+    final class Probe: UIView {
+        var sessionID: UUID?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            note()
+        }
+
+        func note() {
+            guard let sessionID, let scene = window?.windowScene else { return }
+            DocumentScenes.note(scene, for: sessionID)
+        }
+    }
+}
+#endif
 
 /// Text on one side, the graph it describes on the other.
 struct SignalGraphEditorView: View {
@@ -772,6 +870,7 @@ struct SignalGraphEditorView: View {
     var done: (() -> Void)?
     @StateObject private var model: SignalGraphEditorModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var compactPane = CompactPane.text
     @State private var showingOpenPanel = false
     @State private var showingSavePanel = false
@@ -797,6 +896,23 @@ struct SignalGraphEditorView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
                 .toolbar {
+                    #if os(iOS)
+                    // In a window of its own the editor may cover its
+                    // document, and nothing else on screen leads back.
+                    if done == nil {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button(action: returnToDocument) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "chevron.backward")
+                                        .fontWeight(.semibold)
+                                    Text("Back")
+                                }
+                            }
+                            .accessibilityLabel("Back to Document")
+                            .help("Go back to the document. The editor stays open behind it")
+                        }
+                    }
+                    #endif
                     SignalGraphEditorToolbar(
                         model: model,
                         // Where there is room, the menus that say what
@@ -883,6 +999,17 @@ struct SignalGraphEditorView: View {
         #endif
     }
 
+    #if os(iOS)
+    /// Brings the document's window forward. The editor is left open, so
+    /// that a text not yet run is still here when it is come back to.
+    private func returnToDocument() {
+        if !DocumentScenes.activate(for: bridge.sessionID) {
+            // The document has gone, and so has any use for its editor.
+            dismissWindow()
+        }
+    }
+    #endif
+
     private func openFile(_ result: Result<URL, Error>) {
         guard case .success(let url) = result else { return }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -939,20 +1066,25 @@ private struct SignalGraphEditorToolbar: ToolbarContent {
             SignalGraphLinkBadge(model: model)
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Toggle(isOn: $model.appliesAsYouType) {
-                Label("Apply as You Type", systemImage: "bolt")
+            // A running graph is given each text that checks as it is
+            // written, so there is nothing to apply. It is started, and
+            // it is stopped.
+            if model.route == nil {
+                Button {
+                    model.run()
+                } label: {
+                    Label("Run", systemImage: "play.fill")
+                }
+                .disabled(!model.outline.ok)
+                .help("Start the graph over this session's sensors")
+            } else {
+                Button {
+                    model.stop()
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                }
+                .help("Stop the graph. Its outputs go, and the text stays here")
             }
-            .help("Put each text that checks to the running graph as it is typed")
-
-            Button {
-                model.run()
-            } label: {
-                Label(model.route == nil ? "Run" : "Apply", systemImage: "play.fill")
-            }
-            .disabled(!model.outline.ok || (model.route != nil && !model.hasChanges))
-            .help(model.route == nil
-                ? "Start the graph over this session's sensors"
-                : "Put this text to the running graph")
 
             Button {
                 model.revert()

@@ -1439,6 +1439,35 @@ should be at every timestamp.
   build compiles and was not driven. Two sensors with a stream of one name
   were tried in tests only.
 
+### The editor in the app
+
+- **A button opens it.** The main window's toolbar has a Signal Graph
+  button beside Add Graph. While a graph is running its dots are filled
+  and tinted. The bar draws a glyph in one colour of its own choosing, so
+  a colour set on the image alone did not show on iPad, and the tint is
+  set on the button. It asks for its own document's editor by session,
+  since on iPad a window has no name to ask by and every open document
+  would otherwise answer. The menu commands are as they were.
+- **On iPad there is a way back.** In a window of its own the editor may
+  cover its document. Its toolbar begins with Back, which brings the
+  document's window forward and leaves the editor open behind it, so a
+  text not yet run is still there. The document's window notes its scene
+  for this as it appears. Shown as a sheet, the editor has Done as before.
+- **A running graph is always given the text.** The switch for applying as
+  you type is gone. Each text that checks goes to the running graph a
+  moment after it is written. With nothing left to apply, the button that
+  started a graph or applied a text now starts one or stops it. Stopping
+  takes the graph's outputs away and leaves the text in the editor.
+- **A text outlives its window.** The session keeps the last text written
+  in the editor, running or not, and the editor begins from it. It is
+  kept only as long as the session, and is still not saved with the
+  document.
+- **Not done.** The editor's window comes back at the next launch on iPad
+  with no document behind it and says so. Restoration cannot be turned off
+  for a scene there as it is on the Mac. The Back button was tried in the
+  iPad simulator with the editor floating over its document, and not with
+  each window full screen. The toolbar button was not tried on the Mac.
+
 ### Graph retention is not the display window
 
 A graph with a 10 s align window and a 100 s decorrelator window needs retention

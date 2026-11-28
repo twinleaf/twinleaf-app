@@ -289,6 +289,11 @@ final class BridgeClient: ObservableObject {
     @Published private(set) var connectionProgress = ConnectionProgress()
     /// The signal graph this document's sessions run, if any.
     @Published private(set) var signalGraph: SignalGraph?
+    /// The signal graph text last written in the editor, running or not.
+    /// The editor begins from it when no graph is running, so that a text
+    /// outlives the editor's window and a stopped graph. Not published:
+    /// only the editor reads it, and only as it opens.
+    var signalGraphDraft: String?
     /// Something to tell the user about the signal graph, once.
     @Published private(set) var signalGraphNotice: String?
     /// The device and log file of the session in progress, kept so that it
