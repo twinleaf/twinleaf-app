@@ -724,20 +724,44 @@ struct SignalGraphEditorDescriptor: Hashable, Codable {
 struct SignalGraphEditorScene: View {
     let descriptor: SignalGraphEditorDescriptor
     @Environment(\.dismissWindow) private var dismissWindow
+    #if os(iOS)
+    /// Whether this is the only window the app has, so that it cannot
+    /// close itself in favour of another.
+    @State private var isStranded = false
+    #endif
 
     var body: some View {
         if let bridge = BridgeSessionRegistry.shared.bridge(for: descriptor.sessionID) {
             SignalGraphEditorView(bridge: bridge)
         } else {
-            // A window the system brought back after its document closed.
-            ContentUnavailableView {
-                Label("Signal Graph Unavailable", systemImage: "point.3.connected.trianglepath.dotted")
-            } description: {
-                Text("The original document is no longer open.")
-            } actions: {
-                Button("Close") {
-                    dismissWindow()
-                }
+            // A window the system brought back after its document closed. A
+            // session is new at every launch, so the document will not come
+            // back to it.
+            #if os(iOS)
+            // iPad restores every window of the last run and cannot be told
+            // to leave this one out, so the window closes itself and shows
+            // another of the app's. It says what it was only where it is
+            // the last one, and closing it would leave the app.
+            if isStranded {
+                unavailable
+            } else {
+                Color.clear
+                    .background(StaleWindowRetirer { isStranded = true })
+            }
+            #else
+            unavailable
+            #endif
+        }
+    }
+
+    private var unavailable: some View {
+        ContentUnavailableView {
+            Label("Signal Graph Unavailable", systemImage: "point.3.connected.trianglepath.dotted")
+        } description: {
+            Text("The original document is no longer open.")
+        } actions: {
+            Button("Close") {
+                dismissWindow()
             }
         }
     }
@@ -828,6 +852,74 @@ enum DocumentScenes {
         }
         UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: session))
         return true
+    }
+
+    /// The sessions of windows that are closing themselves.
+    private static var retiring: Set<String> = []
+
+    /// Closes a window that has lost its document and shows another of the
+    /// app's windows in its place. False if the app has no other, and the
+    /// window is left as it is.
+    static func retire(_ scene: UIWindowScene) -> Bool {
+        let application = UIApplication.shared
+        let stale = scene.session
+        if retiring.contains(stale.persistentIdentifier) {
+            return true
+        }
+        let others = application.openSessions.filter {
+            $0 != stale && !retiring.contains($0.persistentIdentifier)
+        }
+        // One already on screen is the least surprising to be left with.
+        let shown = others.first { $0.scene?.activationState == .foregroundActive }
+            ?? others.first { $0.scene?.activationState == .foregroundInactive }
+        guard let other = shown ?? others.first(where: { $0.scene != nil }) ?? others.first else {
+            return false
+        }
+        retiring.insert(stale.persistentIdentifier)
+        application.activateSceneSession(for: UISceneSessionActivationRequest(session: other))
+        Task { @MainActor in
+            // Closing the window in front before another has come forward
+            // leaves the app for the Home Screen.
+            for _ in 0..<40 where other.scene?.activationState != .foregroundActive {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            application.requestSceneSessionDestruction(stale, options: nil, errorHandler: nil)
+        }
+        return true
+    }
+}
+
+/// Sits in a window that has lost its document and closes it. A popped-out
+/// plot's window uses it as the editor's does.
+struct StaleWindowRetirer: UIViewRepresentable {
+    /// Called where the window is the app's last and stays.
+    let stranded: () -> Void
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.stranded = stranded
+        probe.isUserInteractionEnabled = false
+        return probe
+    }
+
+    func updateUIView(_ probe: Probe, context: Context) {
+        probe.stranded = stranded
+    }
+
+    final class Probe: UIView {
+        var stranded: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window?.windowScene != nil else { return }
+            // Not within the update that put the view in its window.
+            Task { @MainActor [weak self] in
+                guard let self, let scene = self.window?.windowScene else { return }
+                if !DocumentScenes.retire(scene) {
+                    self.stranded?()
+                }
+            }
+        }
     }
 }
 

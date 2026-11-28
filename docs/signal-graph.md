@@ -1462,11 +1462,21 @@ should be at every timestamp.
   in the editor, running or not, and the editor begins from it. It is
   kept only as long as the session, and is still not saved with the
   document.
-- **Not done.** The editor's window comes back at the next launch on iPad
-  with no document behind it and says so. Restoration cannot be turned off
-  for a scene there as it is on the Mac. The Back button was tried in the
-  iPad simulator with the editor floating over its document, and not with
-  each window full screen. The toolbar button was not tried on the Mac.
+- **A window brought back without its document closes itself.** iPad
+  restores every window of the last run, and restoration cannot be turned
+  off for a scene there as it is on the Mac. A session is new at every
+  launch, so the editor's window came back with no document to find and
+  said only that. It now shows another of the app's windows and asks for
+  its own scene to be destroyed, once the other is in front, since closing
+  the window in front first leaves the app for the Home Screen. A
+  popped-out plot's window had the same fault and closes itself the same
+  way. Where the window is the only one the app has, it stays and says
+  what it was, as before.
+- **Not done.** That last case was not tried, having no way to bring it
+  about in the simulator. A document closed while its editor is open
+  leaves the editor as it was. The Back button was tried in the iPad
+  simulator with the editor floating over its document, and not with each
+  window full screen. The toolbar button was not tried on the Mac.
 
 ### Graph retention is not the display window
 

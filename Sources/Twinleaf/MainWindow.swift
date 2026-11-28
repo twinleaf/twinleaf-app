@@ -3264,6 +3264,11 @@ struct IPadPlotPopoutScene: View {
     let descriptor: PlotPopoutDescriptor
     @State private var verticalAxisModes: [Int: VerticalAxisMode] = [:]
     @State private var independentAxisLabelVisibility: [Int: Bool] = [:]
+    #if os(iOS)
+    /// Whether this is the only window the app has, so that it cannot
+    /// close itself in favour of another.
+    @State private var isStranded = false
+    #endif
 
     var body: some View {
         if let bridge = BridgeSessionRegistry.shared.bridge(for: descriptor.sessionID) {
@@ -3275,12 +3280,28 @@ struct IPadPlotPopoutScene: View {
             )
             .navigationTitle(plotTitle(bridge: bridge))
         } else {
-            ContentUnavailableView(
-                "Plot Unavailable",
-                systemImage: "chart.xyaxis.line",
-                description: Text("The original document is no longer open.")
-            )
+            // A window the system brought back without its document, as
+            // the signal graph editor's may be. It closes itself the same
+            // way.
+            #if os(iOS)
+            if isStranded {
+                unavailable
+            } else {
+                Color.clear
+                    .background(StaleWindowRetirer { isStranded = true })
+            }
+            #else
+            unavailable
+            #endif
         }
+    }
+
+    private var unavailable: some View {
+        ContentUnavailableView(
+            "Plot Unavailable",
+            systemImage: "chart.xyaxis.line",
+            description: Text("The original document is no longer open.")
+        )
     }
 
     private func plotTitle(bridge: BridgeClient) -> String {
