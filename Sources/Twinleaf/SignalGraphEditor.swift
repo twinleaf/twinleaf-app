@@ -271,6 +271,12 @@ struct SignalGraphOutline: Decodable, Equatable {
             .min { $0.range.length < $1.range.length }
     }
 
+    /// Whether the text computes anything. One with no outputs checks, and
+    /// yet is no graph: a running one will not take it.
+    var hasOutputs: Bool {
+        nodes.contains { $0.kind == "output" }
+    }
+
     func node(id: String?) -> Node? {
         guard let id else { return nil }
         return nodes.first { $0.id == id }
@@ -306,8 +312,10 @@ protocol SignalGraphTextPort: AnyObject {
 final class SignalGraphEditorModel: ObservableObject {
     /// How things stand between the text here and the graph that is running.
     enum Link: Equatable {
-        /// No graph is running in this session.
+        /// No graph is running in this session, and none is asked for.
         case offline
+        /// A graph has been asked for and is not up yet.
+        case waiting(BridgeClient.SignalGraphWait)
         /// The graph is running this text.
         case running
         /// The text here has changes the graph has not been given.
@@ -335,6 +343,14 @@ final class SignalGraphEditorModel: ObservableObject {
     private var applyTask: Task<Void, Never>?
     private var logObservation: AnyCancellable?
     private var isApplying = false
+    /// Whether the text has been changed here since it was last the
+    /// session's. A graph that comes up with another text does not replace
+    /// one that has.
+    private var isEdited = false
+    /// Whether the text the editor opened with has been given to the
+    /// session, which happens once, when the editor first learns how the
+    /// session stands.
+    private var hasOpened = false
     /// The device's log messages already seen when the last text was put to
     /// it, so that what it says about that text can be told from the rest.
     private var logSeen: Set<UUID> = []
@@ -417,9 +433,15 @@ final class SignalGraphEditorModel: ObservableObject {
             selectedNodeID = nil
         }
         port?.restyle()
+        isEdited = true
         noteEdited()
-        scheduleApply(after: .milliseconds(350))
+        scheduleApply(after: Self.pause)
     }
+
+    /// How long the text is left alone after a keystroke before it is
+    /// applied, so that a line is not run at every moment it happens to
+    /// check on the way to being written.
+    private static let pause: Duration = .milliseconds(700)
 
     func selectionDidChange(_ selection: NSRange) {
         guard !isRevealing else { return }
@@ -452,6 +474,7 @@ final class SignalGraphEditorModel: ObservableObject {
     private func load(_ newText: String) {
         guard newText != text else { return }
         text = newText
+        isEdited = false
         bridge.signalGraphDraft = newText
         outline = SignalGraphOutline.read(newText, streams: knownStreams)
         drawn = outline
@@ -558,21 +581,38 @@ final class SignalGraphEditorModel: ObservableObject {
     /// text if one is running, and takes it when there are no edits here to
     /// lose.
     func refresh() async {
+        let opening = !hasOpened
+        hasOpened = true
         guard let route else {
             runningText = nil
-            link = .offline
+            link = standing
+            // The text the editor opens with is what the session computes,
+            // like any text after it. Only one the user has written can be
+            // here to run, one whose graph was removed from the Device menu
+            // among them: the example to begin from is commented out.
+            if opening, bridge.signalGraph == nil, outline.ok, outline.hasOutputs {
+                offer()
+            }
             return
         }
         guard !isApplying else { return }
         do {
             let running = try await bridge.readSignalGraphText(route: route)
-            let wasClean = runningText == nil || runningText == text
+            // A graph that has just come up may have started from a text
+            // since overtaken: it is asked for after a pause in the typing
+            // and takes a moment to arrive. The text here is then the one
+            // meant, and the graph is brought to it.
+            let arrived = runningText == nil
+            let wasClean = runningText.map { $0 == text } ?? !isEdited
             runningText = running
             if wasClean {
                 load(running)
             }
             if link != .refused {
                 link = running == text ? .running : .edited
+            }
+            if arrived, running != text {
+                scheduleApply(after: .milliseconds(40))
             }
         } catch {
             link = .failed(error.localizedDescription)
@@ -590,39 +630,50 @@ final class SignalGraphEditorModel: ObservableObject {
     /// Replaces the text with a file's.
     func open(_ newText: String) {
         load(newText)
+        isEdited = true
         noteEdited()
         scheduleApply(after: .milliseconds(50))
     }
 
-    /// Starts a graph with the text when the session has none. One that is
-    /// running is given each text that checks as it is written, and needs
-    /// no telling.
-    func run() {
-        applyTask?.cancel()
-        guard route != nil else {
-            guard outline.ok else { return }
-            bridge.setSignalGraph(SignalGraph(name: bridge.signalGraph?.name ?? "Signal Graph", text: text))
-            return
-        }
-        Task { await apply() }
+    /// How things stand with no graph running: one asked for is on its
+    /// way, or waits for what it needs.
+    private var standing: Link {
+        bridge.signalGraphWait.map(Link.waiting) ?? .offline
     }
 
-    /// Stops the graph. Its outputs go, and the text stays here to be run
-    /// again.
-    func stop() {
-        applyTask?.cancel()
-        bridge.signalGraphDraft = text
-        bridge.setSignalGraph(nil)
+    /// Gives the session the text while no graph is running. One with an
+    /// output asks for a graph, which reconnects the session to mount the
+    /// outputs beside the sensors. One with none is no graph, and takes
+    /// back one that was asked for and has not come up.
+    private func offer() {
+        if outline.hasOutputs {
+            bridge.offerSignalGraph(text: text)
+        } else if bridge.signalGraph != nil {
+            bridge.forgetSignalGraph()
+        }
+        link = standing
     }
 
     private func noteEdited() {
-        guard route != nil, !isApplying else { return }
+        guard !isApplying else { return }
+        guard route != nil else {
+            // A text that will ask for a graph when the pause is over.
+            link = outline.ok && outline.hasOutputs ? .edited : standing
+            return
+        }
         link = hasChanges ? .edited : .running
     }
 
+    /// How long a text that has lost its outputs is left before the graph
+    /// is taken away. Longer than the pause after a keystroke: the session
+    /// reconnects, and an output cut to be pasted elsewhere should not
+    /// cost that twice.
+    private static let stopPause: Duration = .seconds(2)
+
     private func scheduleApply(after delay: Duration) {
         applyTask?.cancel()
-        guard route != nil else { return }
+        let stops = route != nil && outline.ok && !outline.hasOutputs
+        let delay = stops ? max(delay, Self.stopPause) : delay
         applyTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
@@ -630,10 +681,24 @@ final class SignalGraphEditorModel: ObservableObject {
         }
     }
 
+    /// Makes the text what the session computes. There is nothing to press
+    /// for this: it follows every change to the text, after a pause.
     private func apply() async {
         // A text that does not check is not sent: the graph would refuse it
         // for the reasons already shown here.
-        guard let route, outline.ok, hasChanges, !isApplying else { return }
+        guard outline.ok, !isApplying else { return }
+        guard let route else {
+            offer()
+            return
+        }
+        guard outline.hasOutputs else {
+            // A text that computes nothing is no graph, and a running one
+            // refuses it. The graph is taken away, which reconnects the
+            // session as starting it did.
+            bridge.setSignalGraph(nil)
+            return
+        }
+        guard hasChanges else { return }
         isApplying = true
         link = .applying
         let sent = text
@@ -668,11 +733,21 @@ final class SignalGraphEditorModel: ObservableObject {
         return value.formatted(style)
     }
 
-    /// A text to begin from when the session has no graph: its first stream
-    /// as a source, and one output. The source names its stream and no more,
-    /// since the sensor says the rest. It carries no comments: the toolbar
-    /// says what there is to read and to call.
+    /// A text to begin from when the session has no graph: an example over
+    /// its first stream, a source and one output, with every line commented
+    /// out. The editor runs the text it is given, and an example is not
+    /// something anyone asked to have computed. Taking the marks off runs
+    /// it. The source names its stream and no more, since the sensor says
+    /// the rest. Nothing else is said in it: the toolbar says what there is
+    /// to read and to call.
     static func starterText(for devices: [DeviceInfo]) -> String {
+        example(for: devices)
+            .split(separator: "\n")
+            .map { "# \($0)\n" }
+            .joined()
+    }
+
+    private static func example(for devices: [DeviceInfo]) -> String {
         let plain = /[A-Za-z_][A-Za-z0-9_]*/
         for device in devices {
             for stream in device.streams {
@@ -691,11 +766,8 @@ final class SignalGraphEditorModel: ObservableObject {
                 let edge = written(max(stream.effectiveSamplingRate / 20, 0.001))
                 return """
                 source a = \(named)
-
                 param edge : Hz = \(edge) [\(written(stream.effectiveSamplingRate / 1000)) .. \(written(stream.effectiveSamplingRate / 2.5))]
-
                 out smooth = a | lowpass(edge)
-
                 """
             }
         }
@@ -703,11 +775,8 @@ final class SignalGraphEditorModel: ObservableObject {
         // the source says what it reads.
         return """
         source a = /0/field @rate(1000) @channels(x, y, z) @unit(nT)
-
         param edge : Hz = 50 [1 .. 400]
-
         out smooth = a | lowpass(edge)
-
         """
     }
 }
@@ -1158,26 +1227,8 @@ private struct SignalGraphEditorToolbar: ToolbarContent {
             SignalGraphLinkBadge(model: model)
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            // A running graph is given each text that checks as it is
-            // written, so there is nothing to apply. It is started, and
-            // it is stopped.
-            if model.route == nil {
-                Button {
-                    model.run()
-                } label: {
-                    Label("Run", systemImage: "play.fill")
-                }
-                .disabled(!model.outline.ok)
-                .help("Start the graph over this session's sensors")
-            } else {
-                Button {
-                    model.stop()
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                }
-                .help("Stop the graph. Its outputs go, and the text stays here")
-            }
-
+            // Nothing here starts, stops or applies. The text is what the
+            // session computes, a pause after it was last changed.
             Button {
                 model.revert()
             } label: {
@@ -1351,8 +1402,16 @@ private struct SignalGraphLinkBadge: View {
         if graphObjects {
             return "Problem reported by the graph"
         }
+        // A text with no outputs checks, and is no graph.
+        let computes = model.outline.hasOutputs
         switch model.link {
-        case .offline: return "Not running"
+        // A text that would run and does not: the graph was removed from
+        // the Device menu with the editor open. Opening the editor again
+        // would run it.
+        case .offline: return computes ? "Starts when edited" : "No outputs"
+        case .waiting(.starting): return "Starting"
+        case .waiting(.sensor): return "Runs when a sensor is connected"
+        case .waiting(.recording): return "Runs from the next connection"
         case .running: return "Running"
         case .edited: return "Edited"
         case .applying: return "Applying"
@@ -1368,7 +1427,7 @@ private struct SignalGraphLinkBadge: View {
         switch model.link {
         case .offline: return .secondary
         case .running: return .green
-        case .edited, .applying: return .orange
+        case .waiting, .edited, .applying: return .orange
         case .refused, .failed: return .red
         }
     }

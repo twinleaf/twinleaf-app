@@ -291,9 +291,11 @@ final class BridgeClient: ObservableObject {
     @Published private(set) var signalGraph: SignalGraph?
     /// The signal graph text last written in the editor, running or not.
     /// The editor begins from it when no graph is running, so that a text
-    /// outlives the editor's window and a stopped graph. Not published:
-    /// only the editor reads it, and only as it opens.
+    /// outlives the editor's window and a graph that was removed. Not
+    /// published: only the editor reads it, and only as it opens.
     var signalGraphDraft: String?
+    /// When the connection that is to start the signal graph began.
+    private var signalGraphConnectedAt: Date?
     /// Something to tell the user about the signal graph, once.
     @Published private(set) var signalGraphNotice: String?
     /// The device and log file of the session in progress, kept so that it
@@ -503,6 +505,56 @@ final class BridgeClient: ObservableObject {
         connect(to: device, logURL: sessionLogURL)
     }
 
+    /// Why a signal graph that has been asked for is not running yet.
+    enum SignalGraphWait: Equatable {
+        /// No sensor is connected. It starts with the next one.
+        case sensor
+        /// A recording is under way, which starting the graph would restart.
+        case recording
+        /// The session is on its way back with the graph beside the sensors.
+        case starting
+    }
+
+    var signalGraphWait: SignalGraphWait? {
+        guard signalGraph != nil, signalGraphRoute == nil, !isInspectionMode else { return nil }
+        guard let device = sessionDevice, device.kind != TwinleafLabcast.deviceKind else {
+            return .sensor
+        }
+        return logPackets > 0 ? .recording : .starting
+    }
+
+    /// How long a graph may take to come up before the next text written
+    /// asks for it again.
+    private static let signalGraphStartPatience: TimeInterval = 5
+
+    /// Gives the session the text its editor now holds, while no graph is
+    /// running. The first such text asks for a graph as `setSignalGraph`
+    /// does. Those after it only keep the graph asked for in step, so that
+    /// typing neither reconnects the session at every pause nor repeats a
+    /// notice. A graph that has not come up some seconds after its
+    /// connection began is asked for again.
+    func offerSignalGraph(text: String) {
+        guard let graph = signalGraph else {
+            setSignalGraph(SignalGraph(name: "Signal Graph", text: text))
+            return
+        }
+        guard graph.text != text else { return }
+        let next = SignalGraph(name: graph.name, text: text)
+        let began = signalGraphConnectedAt.map { Date().timeIntervalSince($0) }
+        if signalGraphWait == .starting, (began ?? .infinity) > Self.signalGraphStartPatience {
+            setSignalGraph(next)
+        } else {
+            signalGraph = next
+        }
+    }
+
+    /// Takes back a graph that was asked for and never came up, so that it
+    /// does not start at the next connection. Nothing is running to stop,
+    /// so there is no reconnecting and nothing to tell the user.
+    func forgetSignalGraph() {
+        signalGraph = nil
+    }
+
     func reportSignalGraphProblem(_ message: String) {
         signalGraphNotice = message
     }
@@ -515,6 +567,7 @@ final class BridgeClient: ObservableObject {
         startIfNeeded()
         sessionDevice = device
         sessionLogURL = logURL
+        signalGraphConnectedAt = signalGraph == nil ? nil : Date()
         logDeviceDiscovery("connect selected url=\(device.url) kind=\(device.kind) label=\(device.label)")
         let attemptID = nextConnectionAttemptID
         nextConnectionAttemptID &+= 1
@@ -1463,8 +1516,11 @@ final class BridgeClient: ObservableObject {
     /// to the running graph in place, so that the next connection starts
     /// from it. Does not reconnect.
     private func noteSignalGraphText(_ text: String) {
-        guard let graph = signalGraph, graph.text != text else { return }
-        signalGraph = SignalGraph(name: graph.name, text: text)
+        guard signalGraph?.text != text else { return }
+        // A graph that is to stop at the next connection, because
+        // stopping it now would restart a recording, is the session's
+        // again when it is given a text to run.
+        signalGraph = SignalGraph(name: signalGraph?.name ?? "Signal Graph", text: text)
     }
 
     /// Sends one request that the bridge answers with a `rawRpcResult`, and

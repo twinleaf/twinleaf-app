@@ -1453,11 +1453,46 @@ should be at every timestamp.
   document's window forward and leaves the editor open behind it, so a
   text not yet run is still there. The document's window notes its scene
   for this as it appears. Shown as a sheet, the editor has Done as before.
-- **A running graph is always given the text.** The switch for applying as
-  you type is gone. Each text that checks goes to the running graph a
-  moment after it is written. With nothing left to apply, the button that
-  started a graph or applied a text now starts one or stops it. Stopping
-  takes the graph's outputs away and leaves the text in the editor.
+- **The text is what the session computes.** The editor has nothing to
+  press. The switch for applying as you type went first, and then the
+  button that ran a text and stopped it. A text that checks is applied
+  0.7 s after its last keystroke, so that a line is not run at every
+  moment it happens to check on the way to being written. A slider or a
+  menu choice is applied at once. What applying means depends on what
+  is running.
+  - *A graph is running.* It is given the text in place, as before.
+  - *None is.* A text with an output asks the session for one, which
+    reconnects it to mount the outputs beside the sensors, as Run did.
+    Texts written while it comes up only restate what was asked, so
+    typing does not reconnect again, and the graph is brought to the
+    text in the editor when it arrives. One asked for more than 5 s
+    after its connection began is asked for again.
+  - *The text has lost its outputs.* That checks, and a running graph
+    refuses it with `E0501`, so it is no graph. The graph is taken away
+    2 s after, which reconnects once more. The longer wait is for an
+    output cut to be pasted elsewhere.
+- **The text the editor opens with runs too.** It is given to the
+  session as the editor opens, like any text after it. For a while it
+  was held back until it was changed, so that looking did not reconnect
+  the session, which left a text that checked and was not running. The
+  example to begin from is commented out instead, every line of it, so
+  the editor opens on nothing to run and taking the marks off runs it.
+  A text the user wrote does run on opening, one whose graph was removed
+  from the Device menu among them, so removing a graph and opening the
+  editor brings it back. With the editor open when its graph is removed,
+  the text stays as it is until it is changed, and the status reads
+  Starts when edited.
+- **A graph that cannot start says why.** With no sensor connected the
+  text is kept and runs from the next connection. During a recording it
+  does the same, since reconnecting would restart the recording, and the
+  main window says so once and not at every pause in the typing. The
+  status reads Starting, Runs when a sensor is connected or Runs from
+  the next connection.
+- **A text the editor has changed is never replaced by the graph's.** The
+  editor took the running text whenever it knew of none, which was safe
+  while a graph was started by a press. Started by a pause, the graph may
+  come up with a text the typing has since overtaken, so the editor keeps
+  a text changed by hand and brings the graph to it.
 - **A text outlives its window.** The session keeps the last text written
   in the editor, running or not, and the editor begins from it. It is
   kept only as long as the session, and is still not saved with the
@@ -1473,7 +1508,15 @@ should be at every timestamp.
   way. Where the window is the only one the app has, it stays and says
   what it was, as before.
 - **Not done.** That last case was not tried, having no way to bring it
-  about in the simulator. A document closed while its editor is open
+  about in the simulator. Of the editor without its button, starting,
+  changing and taking away a graph were tried in the iPad simulator. A
+  recording, a session with no sensor, a start that fails and typing
+  while a graph comes up were not brought about on purpose. A text
+  running as the editor opens was tried with the example left
+  uncommented in a build made for that, and not by removing a graph
+  from the menu. Nothing but a text with no outputs stops a graph from
+  the editor. Remove Signal
+  Graph in the Device menu still does. A document closed while its editor is open
   leaves the editor as it was. The Back button was tried in the iPad
   simulator with the editor floating over its document, and not with each
   window full screen. The toolbar button was not tried on the Mac.
