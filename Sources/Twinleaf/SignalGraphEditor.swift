@@ -1224,7 +1224,7 @@ private struct SignalGraphEditorToolbar: ToolbarContent {
             SignalGraphFunctionsMenu(model: model, titled: titled)
         }
         ToolbarItem(placement: .principal) {
-            SignalGraphLinkBadge(model: model)
+            SignalGraphStatusButton(model: model)
         }
         ToolbarItemGroup(placement: .primaryAction) {
             // Nothing here starts, stops or applies. The text is what the
@@ -1368,68 +1368,211 @@ private struct SignalGraphToolbarMenuLabel: View {
     }
 }
 
-/// How the text here stands with the running graph, in a word.
-private struct SignalGraphLinkBadge: View {
+/// How the text here stands with the running graph, as the bar shows it:
+/// a symbol, and the words for it when they are asked for.
+private struct SignalGraphStatus: Equatable {
+    /// What the symbol is saying, which is all its colour and movement go
+    /// by. There are five things to tell apart at a glance, and the words
+    /// tell the rest.
+    enum Kind {
+        /// Nothing runs, and nothing is on its way to.
+        case idle
+        /// The text is on its way to the graph. It gets there by itself.
+        case working
+        /// Something outside the editor has to happen first.
+        case waiting
+        case running
+        case broken
+    }
+
+    let kind: Kind
+    let title: String
+    let detail: String
+
+    var symbol: String {
+        switch kind {
+        case .idle: return "circle.dashed"
+        case .working: return "progress.indicator"
+        case .waiting: return "hourglass"
+        case .running: return "checkmark.circle.fill"
+        case .broken: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    /// The colour says whose move it is: nobody's while the text is on its
+    /// way or there is nothing to run.
+    var color: Color? {
+        switch kind {
+        case .idle: return .secondary
+        case .working: return nil
+        case .waiting: return .orange
+        case .running: return .green
+        case .broken: return .red
+        }
+    }
+}
+
+extension SignalGraphEditorModel {
+    fileprivate var status: SignalGraphStatus {
+        let errors = outline.problems.filter(\.isError).count
+        if errors > 0 {
+            return SignalGraphStatus(
+                kind: .broken,
+                title: errors == 1 ? "1 Error" : "\(errors) Errors",
+                // With no graph running there may still be one waiting to,
+                // on the last text that checked.
+                detail: route == nil
+                    ? "The text is applied once it checks."
+                    : "The graph goes on running the last text that checked."
+            )
+        }
+        // The graph took the text and then found fault with it: the sensors
+        // are not what the text says they are.
+        if link == .running, !deviceMessages.isEmpty {
+            return SignalGraphStatus(
+                kind: .broken,
+                title: "Problem Reported by the Graph",
+                detail: "The graph took this text and found fault with it. What it said is under the text."
+            )
+        }
+        switch link {
+        case .offline:
+            // A text with no outputs checks, and is no graph.
+            guard outline.hasOutputs else {
+                return SignalGraphStatus(
+                    kind: .idle,
+                    title: "No Outputs",
+                    detail: "A graph starts when the text has an output."
+                )
+            }
+            // A text that would run and does not: the graph was removed
+            // from the Device menu with the editor open. Opening the editor
+            // again would run it.
+            return SignalGraphStatus(
+                kind: .idle,
+                title: "Not Running",
+                detail: "A graph starts when the text is next edited."
+            )
+        case .waiting(.starting):
+            return SignalGraphStatus(
+                kind: .working,
+                title: "Starting",
+                detail: "The session is reconnecting with the graph in it."
+            )
+        case .waiting(.sensor):
+            return SignalGraphStatus(
+                kind: .waiting,
+                title: "Waiting for a Sensor",
+                detail: "The graph runs when a sensor is connected."
+            )
+        case .waiting(.recording):
+            return SignalGraphStatus(
+                kind: .waiting,
+                title: "Waiting for the Next Connection",
+                detail: "Reconnecting now would restart the recording, so the graph runs from the next connection."
+            )
+        case .running:
+            return SignalGraphStatus(
+                kind: .running,
+                title: "Running",
+                detail: "The session is computing this text."
+            )
+        case .edited:
+            return SignalGraphStatus(
+                kind: .working,
+                title: "Edited",
+                detail: "The change is applied a moment after the last one."
+            )
+        case .applying:
+            return SignalGraphStatus(
+                kind: .working,
+                title: "Applying",
+                detail: "The graph is being given this text."
+            )
+        case .refused:
+            return SignalGraphStatus(
+                kind: .broken,
+                title: "Refused by the Graph",
+                detail: "The graph would not take this text. What it said is under the text."
+            )
+        case .failed(let message):
+            return SignalGraphStatus(kind: .broken, title: "Failed", detail: message)
+        }
+    }
+}
+
+/// The status in the bar. It is a symbol alone, since the bar gives a
+/// button its room and gives words in a view of one's own none. The words
+/// are a click away, and are what a pointer resting on it is told.
+private struct SignalGraphStatusButton: View {
     @ObservedObject var model: SignalGraphEditorModel
+    @State private var showingDetail = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-            Text(label)
+        let status = model.status
+        Button {
+            showingDetail = true
+        } label: {
+            Label {
+                Text(status.title)
+            } icon: {
+                SignalGraphStatusSymbol(status: status)
+            }
+        }
+        .labelStyle(.iconOnly)
+        // A bar on iPad draws its symbols in the button's tint and no other
+        // colour.
+        .tint(status.color)
+        .help(status.title)
+        #if os(macOS)
+        .popover(isPresented: $showingDetail, arrowEdge: .bottom) {
+            SignalGraphStatusDetail(status: status)
+        }
+        #else
+        // No edge is asked for here. From the middle of an iPad's bar an
+        // arrow at the bottom is taken to be at the popover's own bottom,
+        // which puts the popover above the bar and off the screen.
+        .popover(isPresented: $showingDetail) {
+            SignalGraphStatusDetail(status: status)
+        }
+        #endif
+    }
+}
+
+/// The status in words: what it is, and what follows from it.
+private struct SignalGraphStatusDetail: View {
+    let status: SignalGraphStatus
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label {
+                Text(status.title)
+                    .font(.headline)
+            } icon: {
+                SignalGraphStatusSymbol(status: status)
+            }
+            Text(status.detail)
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .accessibilityElement(children: .combine)
+        .padding(16)
+        .frame(width: 280, alignment: .leading)
+        .presentationCompactAdaptation(.popover)
     }
+}
 
-    private var errors: Int {
-        model.outline.problems.filter(\.isError).count
-    }
+private struct SignalGraphStatusSymbol: View {
+    let status: SignalGraphStatus
 
-    /// The graph took the text and then found fault with it: the sensors
-    /// are not what the text says they are.
-    private var graphObjects: Bool {
-        model.link == .running && !model.deviceMessages.isEmpty
-    }
-
-    private var label: String {
-        if errors > 0 {
-            return errors == 1 ? "1 error" : "\(errors) errors"
-        }
-        if graphObjects {
-            return "Problem reported by the graph"
-        }
-        // A text with no outputs checks, and is no graph.
-        let computes = model.outline.hasOutputs
-        switch model.link {
-        // A text that would run and does not: the graph was removed from
-        // the Device menu with the editor open. Opening the editor again
-        // would run it.
-        case .offline: return computes ? "Starts when edited" : "No outputs"
-        case .waiting(.starting): return "Starting"
-        case .waiting(.sensor): return "Runs when a sensor is connected"
-        case .waiting(.recording): return "Runs from the next connection"
-        case .running: return "Running"
-        case .edited: return "Edited"
-        case .applying: return "Applying"
-        case .refused: return "Refused by the graph"
-        case .failed(let message): return message
-        }
-    }
-
-    private var color: Color {
-        if errors > 0 || graphObjects {
-            return .red
-        }
-        switch model.link {
-        case .offline: return .secondary
-        case .running: return .green
-        case .waiting, .edited, .applying: return .orange
-        case .refused, .failed: return .red
-        }
+    var body: some View {
+        Image(systemName: status.symbol)
+            .symbolEffect(
+                .variableColor.iterative,
+                options: .repeat(.continuous),
+                isActive: status.kind == .working
+            )
+            .foregroundStyle(status.color ?? .primary)
     }
 }
 

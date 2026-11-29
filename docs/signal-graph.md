@@ -1481,13 +1481,32 @@ should be at every timestamp.
   from the Device menu among them, so removing a graph and opening the
   editor brings it back. With the editor open when its graph is removed,
   the text stays as it is until it is changed, and the status reads
-  Starts when edited.
+  Not Running.
 - **A graph that cannot start says why.** With no sensor connected the
   text is kept and runs from the next connection. During a recording it
   does the same, since reconnecting would restart the recording, and the
   main window says so once and not at every pause in the typing. The
-  status reads Starting, Runs when a sensor is connected or Runs from
-  the next connection.
+  status reads Starting, Waiting for a Sensor or Waiting for the Next
+  Connection.
+- **The status is a symbol.** It was a dot and a few words in the middle
+  of the toolbar, where a view of one's own is given a capsule with no
+  room around what it holds, and where the longer statuses did not fit.
+  It is a button now, which the bar does give room, holding one of five
+  symbols. A dashed circle in grey means nothing runs and nothing is on
+  its way to. A spinner in the text's own colour means the text is on
+  its way, edited, being applied or starting, and gets there by itself.
+  An orange hourglass means something outside the editor has to happen
+  first, a sensor or the next connection. A green check means the
+  session is computing this text. A red warning triangle means errors in
+  the text, a text the graph refused or found fault with, or a failure
+  to reach it. The colour says whose move it is. The button shows the
+  words, the status and a line on what follows from it, in a popover,
+  and a pointer resting on it is told the status. On iPad the bar draws
+  a symbol in its button's tint, as with the button that opens the
+  editor, and the popover asks for no arrow edge: from the middle of the
+  bar an arrow at the bottom put the popover above the bar and off the
+  screen, though the main window's popovers ask for that edge and open
+  below their buttons. The Mac's asks for the bottom edge as those do.
 - **A text the editor has changed is never replaced by the graph's.** The
   editor took the running text whenever it knew of none, which was safe
   while a graph was started by a press. Started by a pause, the graph may
@@ -1510,8 +1529,15 @@ should be at every timestamp.
 - **Not done.** That last case was not tried, having no way to bring it
   about in the simulator. Of the editor without its button, starting,
   changing and taking away a graph were tried in the iPad simulator. A
-  recording, a session with no sensor, a start that fails and typing
-  while a graph comes up were not brought about on purpose. A text
+  session with no sensor was tried later, with the status: the text
+  waited, and ran when a sensor was connected. A recording, a start that
+  fails and typing while a graph comes up were not brought about on
+  purpose. Of the status, the dashed circle, the spinner, the hourglass
+  for a sensor, the check and the triangle for an error in the text were
+  seen there, each with its popover but the spinner. A refusal, a
+  failure, a graph's own complaint, the hourglass of a recording and
+  Not Running were not. On the Mac the button was drawn in each state in
+  a toolbar off screen, light and dark, and its popover was not seen. A text
   running as the editor opens was tried with the example left
   uncommented in a build made for that, and not by removing a graph
   from the menu. Nothing but a text with no outputs stops a graph from
