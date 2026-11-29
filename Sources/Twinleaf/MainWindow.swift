@@ -9408,17 +9408,32 @@ private struct SidebarTapGesture: UIGestureRecognizerRepresentable {
 }
 #endif
 
+/// A label with its value or control beside it, or under it where the row
+/// is too narrow for the two.
 private struct SidebarValueRowLayout: Layout {
     var labelMinimumWidth: CGFloat = sidebarInlineLabelMinimumWidth
+    /// Whether the control goes under a label that would not fit whole
+    /// beside it. Otherwise the label is cut short to make room, down to
+    /// its minimum width. A setting is known by its name, which loses its
+    /// middle when it is cut, so a setting's row keeps it whole.
+    var keepsLabelWhole = false
     var horizontalSpacing: CGFloat = 8
     var verticalSpacing: CGFloat = 3
+
+    /// Room left under a control that went under its label, where rows
+    /// keep their labels whole. Without it a run of such rows is names and
+    /// controls evenly spaced, and a control reads as well with the name
+    /// under it as with its own.
+    private var wrappedBottomSpacing: CGFloat {
+        keepsLabelWhole ? 6 : 0
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard subviews.count >= 2 else { return .zero }
 
         let availableWidth = proposal.width ?? .infinity
         let controlSize = subviews[1].sizeThatFits(.unspecified)
-        if usesHorizontalLayout(width: availableWidth, controlWidth: controlSize.width) {
+        if usesHorizontalLayout(width: availableWidth, label: subviews[0], controlWidth: controlSize.width) {
             let labelWidth = max(labelMinimumWidth, availableWidth - horizontalSpacing - controlSize.width)
             let labelSize = subviews[0].sizeThatFits(ProposedViewSize(width: labelWidth, height: proposal.height))
             let width = proposal.width ?? labelSize.width + horizontalSpacing + controlSize.width
@@ -9427,14 +9442,17 @@ private struct SidebarValueRowLayout: Layout {
 
         let labelSize = subviews[0].sizeThatFits(ProposedViewSize(width: availableWidth, height: proposal.height))
         let width = proposal.width ?? max(labelSize.width, controlSize.width)
-        return CGSize(width: width, height: labelSize.height + verticalSpacing + controlSize.height)
+        return CGSize(
+            width: width,
+            height: labelSize.height + verticalSpacing + controlSize.height + wrappedBottomSpacing
+        )
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count >= 2 else { return }
 
         let controlSize = subviews[1].sizeThatFits(.unspecified)
-        if usesHorizontalLayout(width: bounds.width, controlWidth: controlSize.width) {
+        if usesHorizontalLayout(width: bounds.width, label: subviews[0], controlWidth: controlSize.width) {
             let labelWidth = max(labelMinimumWidth, bounds.width - horizontalSpacing - controlSize.width)
             let labelSize = subviews[0].sizeThatFits(ProposedViewSize(width: labelWidth, height: bounds.height))
             let labelY = bounds.minY + max(0, (bounds.height - labelSize.height) / 2)
@@ -9465,9 +9483,14 @@ private struct SidebarValueRowLayout: Layout {
         }
     }
 
-    private func usesHorizontalLayout(width: CGFloat, controlWidth: CGFloat) -> Bool {
+    private func usesHorizontalLayout(width: CGFloat, label: LayoutSubview, controlWidth: CGFloat) -> Bool {
         guard width.isFinite else { return true }
-        return width >= labelMinimumWidth + horizontalSpacing + controlWidth
+        // The width the label would take with nothing in its way, on one
+        // line.
+        let labelWidth = keepsLabelWhole
+            ? label.sizeThatFits(.unspecified).width.rounded(.up)
+            : labelMinimumWidth
+        return width >= labelWidth + horizontalSpacing + controlWidth
     }
 }
 
@@ -11148,6 +11171,13 @@ private struct RPCWriteHalo: ViewModifier {
     }
 }
 
+/// A setting's name with a place to break after each dot, so that a name
+/// too long for the sidebar goes onto its second line between two of its
+/// parts and not in the middle of one.
+private func breakableSettingName(_ name: String) -> String {
+    name.replacingOccurrences(of: ".", with: ".\u{200B}")
+}
+
 private struct RpcRow: View, @MainActor Equatable {
     let bridge: BridgeClient
     let rpc: RpcInfo
@@ -11179,7 +11209,7 @@ private struct RpcRow: View, @MainActor Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            SidebarValueRowLayout() {
+            SidebarValueRowLayout(keepsLabelWhole: true) {
                 labelContent
                     .layoutPriority(1)
                 trailingControls
@@ -11236,9 +11266,11 @@ private struct RpcRow: View, @MainActor Equatable {
     }
 
     private var settingNameText: some View {
-        Text(labelOverride ?? rpc.name)
+        Text(breakableSettingName(labelOverride ?? rpc.name))
             .font(.body)
-            .lineLimit(1)
+            // One line beside its control. Under a name that has the row
+            // to itself and is still too long, a second.
+            .lineLimit(2)
             .truncationMode(.middle)
             .foregroundStyle(settingNameColor)
     }
@@ -11520,7 +11552,7 @@ private struct UnifiedRpcRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            SidebarValueRowLayout() {
+            SidebarValueRowLayout(keepsLabelWhole: true) {
                 labelContent
                     .layoutPriority(1)
                 trailingControls
@@ -11542,9 +11574,9 @@ private struct UnifiedRpcRow: View {
 
     private var labelContent: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(primary.name)
+            Text(breakableSettingName(primary.name))
                 .font(.body)
-                .lineLimit(1)
+                .lineLimit(2)
                 .truncationMode(.middle)
                 .settingDragSource(rpcs)
                 .contextMenu {
