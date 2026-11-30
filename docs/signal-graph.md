@@ -1507,6 +1507,29 @@ should be at every timestamp.
   bar an arrow at the bottom put the popover above the bar and off the
   screen, though the main window's popovers ask for that edge and open
   below their buttons. The Mac's asks for the bottom edge as those do.
+- **A param written into a running graph is a setting at once.** A client
+  reads a device's RPCs when the device starts and keeps the list, and a
+  graph given a text in place does not start again. So a `param` added to
+  a running graph was an RPC that answered and that the sidebar did not
+  list until the session was reconnected. The graph now announces
+  `rpc.hash` whenever a text gives it other RPCs, which is how firmware
+  says its table has changed. The proxy reads the table again on that,
+  and the sidebar follows with the values read anew. A param taken out
+  goes the same way, and so do the two ends of a range. A text with the
+  same params says nothing of the table.
+- **A value the text changes is a setting changed.** A client reads a
+  value once too. A param whose number was retyped, or dragged on the
+  editor's slider, went on showing its old value in the sidebar until
+  Settings was refreshed, and the end of a range that was retyped did
+  the same. The graph now announces every RPC that no longer replies
+  what it did, as a sensor announces a setting whoever changed it: after
+  a text is taken, and after a param is set over RPC. That is a param's
+  value, an end of its range and the size of the spec. The app already
+  takes such an announcement for a sensor's settings, and shows it. An
+  RPC that is new is not announced, since it is read with the table that
+  lists it. The announcements are not numbered. The graph lists no
+  `settings.version` for a client to count them by, so the proxy keeps
+  none of its values and reads each when asked.
 - **A text the editor has changed is never replaced by the graph's.** The
   editor took the running text whenever it knew of none, which was safe
   while a graph was started by a press. Started by a pause, the graph may
@@ -1537,7 +1560,13 @@ should be at every timestamp.
   seen there, each with its popover but the spinner. A refusal, a
   failure, a graph's own complaint, the hourglass of a recording and
   Not Running were not. On the Mac the button was drawn in each state in
-  a toolbar off screen, light and dark, and its popover was not seen. A text
+  a toolbar off screen, light and dark, and its popover was not seen. Of
+  params as settings, these were tried in the iPad simulator and not on
+  the Mac: a ranged param added to a running graph and taken out again,
+  its value and the end of its range retyped, its value dragged on the
+  editor's slider, and its value typed into the sidebar's field, which
+  the editor's text then showed. A slider dragged out of the sidebar
+  onto the graphs was not tried. A text
   running as the editor opens was tried with the example left
   uncommented in a build made for that, and not by removing a graph
   from the menu. Nothing but a text with no outputs stops a graph from
