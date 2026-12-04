@@ -6960,10 +6960,15 @@ fn build_live_timeseries_series<'a>(
             continue;
         }
         let points = match view.decimation_method {
-            DecimationMethod::Fpcs => state
-                .fpcs_for_pane(pane_id)
-                .map(|fpcs| fpcs.point_source_since(points_start))
-                .unwrap_or_else(|| state.point_source_between(points_start, window_end)),
+            DecimationMethod::Fpcs => match state.fpcs_for_pane(pane_id) {
+                Some(fpcs) if fpcs.ratio > 1 => fpcs.point_source_since(points_start),
+                // A decimator that keeps every sample still holds the newest
+                // one back until the next arrives, which on a slow stream is
+                // a long time. Send the samples themselves, with no upper
+                // bound, as the decimator's are.
+                Some(_) => state.point_source_between(points_start, f64::INFINITY),
+                None => state.point_source_between(points_start, window_end),
+            },
             DecimationMethod::None => state.point_source_between(points_start, window_end),
         };
 
@@ -8943,6 +8948,35 @@ mod tests {
         // The lead-in is capped for long windows.
         view.window_seconds = 100.0;
         assert_eq!(live_scroll_lead_in_seconds(&view), 0.25);
+    }
+
+    #[test]
+    fn live_timeseries_frames_of_a_slow_stream_end_at_its_newest_sample() {
+        let key = ColumnKeyDto::raw("/0".to_string(), 1, 0);
+        let mut state = ColumnState::new("a".to_string(), "V".to_string(), 1.0);
+        let view = ViewConfig::default();
+        for i in 0..8 {
+            let point = Point {
+                x: i as f64,
+                y: (i % 3) as f64,
+            };
+            state.push_raw(point, live_retention_seconds(&view));
+            state.process_fpcs_point(0, &view, point);
+        }
+        // At one sample a second the decimator keeps them all, a sample late.
+        let fpcs = state.fpcs_for_pane(0).unwrap();
+        assert_eq!(fpcs.ratio, 1);
+        assert_eq!(fpcs.output.back().map(|point| point.x), Some(6.0));
+
+        let states = HashMap::from([(key.clone(), state)]);
+        let pane = vec![key];
+        let (view_end, series, _) = build_live_timeseries_series(0, &states, &pane, &view, None);
+        assert_eq!(view_end, Some(7.0));
+        let PlotPointSource::DequeRange { points, start, end } = &series[0].points else {
+            panic!("a live frame reads its points from a ring");
+        };
+        let xs: Vec<f64> = points.range(*start..*end).map(|point| point.x).collect();
+        assert_eq!(xs, (0..8).map(f64::from).collect::<Vec<_>>());
     }
 
     #[test]

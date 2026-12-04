@@ -564,7 +564,7 @@ struct PlotCanvas: View {
     }
 
     /// The trace, slid right by however far the drawn window currently ends
-    /// before the newest data.
+    /// before the newest data, or left by how far it ends after it.
     ///
     /// A trace with few enough points is drawn in layers that Core Animation
     /// slides on its own, which keeps the motion even while the main thread
@@ -2254,6 +2254,7 @@ private struct PlotLiveScroll: Equatable {
     let playout: PlotScrollPlayout
 
     /// How long before the newest data the drawn window ends at `mediaTime`.
+    /// Negative while it ends after it, between a slow stream's samples.
     func lag(at mediaTime: Double) -> Double {
         min(maximumLag, playout.lag(at: mediaTime))
     }
@@ -2275,20 +2276,26 @@ private struct PlotHorizontalClip: Shape {
 }
 
 /// Where a live timeseries window ends from one data frame to the next. It
-/// ends `lag` seconds before the frame's newest data at `time` and closes on
-/// it at `rate`, stopping when it gets there.
+/// ends `lag` seconds before the frame's newest data at `time` and moves on
+/// at `rate`, stopping `lead` seconds past that data.
 struct PlotScrollPlayout: Equatable {
     /// The newest time in the frame, where its x range ends.
     var dataEnd: Double
-    /// How long before `dataEnd` the window ended at `time`.
+    /// How long before `dataEnd` the window ended at `time`. Negative once
+    /// the window is past it.
     var lag: Double
     /// The media time (`CACurrentMediaTime`) `lag` was true at.
     var time: Double
     /// Seconds of data the window takes in per second.
     var rate: Double
+    /// How far past `dataEnd` the window goes before it stops. Nothing for a
+    /// stream that has new data in every frame. A slower stream's window
+    /// keeps moving between its samples, so this is long enough to reach the
+    /// next one.
+    var lead = 0.0
 
     func lag(at mediaTime: Double) -> Double {
-        max(0, lag - rate * (mediaTime - time))
+        max(-lead, lag - rate * (mediaTime - time))
     }
 
     func displayEnd(at mediaTime: Double) -> Double {
@@ -2306,16 +2313,25 @@ struct PlotScrollPlayout: Equatable {
 /// that a frame held up by a busy main thread still lands before the window
 /// reaches the end of the data. The window steers toward that distance by
 /// running a few percent slow or a little fast, which is too little to see.
+///
+/// A stream slower than a few samples a second cannot be covered that way
+/// without showing each sample late. Its window keeps time between samples
+/// instead: it moves on past the newest one, and the next arrives at the
+/// right edge. The trace then ends short of that edge until it does.
 final class PlotScrollClock {
     /// The most the drawn window may end before the newest data. Frames carry
     /// this much history ahead of the window; it must not exceed
     /// `live_scroll_lead_in_seconds` in the Rust core.
     static func maximumLag(windowSeconds: Double) -> Double {
-        min(0.25, windowSeconds * 0.25)
+        min(longestLag, windowSeconds * 0.25)
     }
 
-    /// A wait this long between frames, or a step this large in the data's
-    /// time, starts the window over instead of scrolling across it.
+    private static let longestLag = 0.25
+    /// How often the core sends a frame, with new data in it or not.
+    private static let frameSeconds = 1.0 / 30.0
+    /// A wait this long for new data, or a step this large in the data's
+    /// time, starts the window over instead of scrolling across it. A sparse
+    /// stream is allowed the waits it has been keeping to.
     private static let restartSeconds = 0.5
     /// Kept in hand beyond the longest recent wait: about a display refresh,
     /// for the time a frame takes to reach the screen.
@@ -2325,16 +2341,41 @@ final class PlotScrollClock {
     /// only slowly, since being further behind than it needs costs nothing.
     private static let slowestRate = 0.95
     private static let fastestRate = 1.01
+    /// The same for a sparse stream, whose window has only to meet each
+    /// sample as it arrives and can follow a sensor clock that is a little
+    /// off either way.
+    private static let sparseRates = 0.9...1.1
     /// How long the window takes to make up a difference from its target.
     private static let correctionSeconds = 1.0
+    /// The longest usual wait the lag can cover. A wait comes out up to a
+    /// frame longer than usual, and a sample up to a frame early or late.
+    private static let longestCoveredGap = longestLag - 2 * frameSeconds - slackSeconds
+    /// A stream turns sparse when its usual wait is longer than that. One
+    /// that has shown three such waits stops being sparse only well below
+    /// it, further than waits vary by, so that it does not go back and forth.
+    private static let sparseReturn = 0.65
+    /// How many of its usual waits a sparse stream's window keeps moving for
+    /// after a sample: enough to ride out one that goes missing.
+    private static let sparseLeadWaits = 2.5
 
     private(set) var playout: PlotScrollPlayout?
     private var lastRevision: UInt64?
-    private var lastArrival: Double?
-    /// Smoothed time between frames.
-    private var meanGap = 1.0 / 30.0
-    /// The longest recent time between frames, easing back toward the mean.
-    private var peakGap = 1.0 / 30.0
+    /// When the newest data last moved on.
+    private var lastAdvance: Double?
+    /// The waits between the last three times it did, newest last.
+    private var recentGaps: [Double] = []
+    private var isSparse = false
+    /// Smoothed time between frames with new data.
+    private var meanGap = frameSeconds
+    /// The longest recent time between them, easing back toward the mean.
+    private var peakGap = frameSeconds
+
+    /// The wait the stream is keeping to: the middle of the last three, so
+    /// that one stall or one early sample does not pass for it.
+    private var usualGap: Double {
+        guard !recentGaps.isEmpty else { return Self.frameSeconds }
+        return recentGaps.sorted()[(recentGaps.count - 1) / 2]
+    }
 
     /// Takes in the frame `revision`, whose newest data is at `dataEnd` and
     /// which arrived at `mediaTime`, and returns how the window moves from
@@ -2349,35 +2390,64 @@ final class PlotScrollClock {
         guard revision != lastRevision, dataEnd.isFinite else { return playout }
         lastRevision = revision
 
-        let gap = lastArrival.map { mediaTime - $0 }
-        lastArrival = mediaTime
+        // A frame with nothing newer leaves the window going as it was.
+        if let playout, dataEnd == playout.dataEnd { return playout }
+
+        let gap = lastAdvance.map { mediaTime - $0 }
+        lastAdvance = mediaTime
+        let restingLag = min(maximumLag, Self.frameSeconds + Self.slackSeconds)
 
         // Start over after a pause, a stall or a jump in the data's time.
-        guard let previous = playout, let gap, gap < Self.restartSeconds,
-              dataEnd >= previous.dataEnd,
-              dataEnd - previous.dataEnd < Self.restartSeconds else {
-            meanGap = 1.0 / 30.0
+        guard let previous = playout, let gap, dataEnd > previous.dataEnd,
+              max(gap, dataEnd - previous.dataEnd) < max(Self.restartSeconds, previous.lead) else {
+            // The wait may be how often this stream has a sample. If it is
+            // not, the next one says so.
+            if let gap, let playout, dataEnd > playout.dataEnd {
+                recentGaps = [gap]
+            } else {
+                recentGaps = []
+            }
+            isSparse = usualGap > Self.longestCoveredGap
+            meanGap = Self.frameSeconds
             peakGap = meanGap
             let start = PlotScrollPlayout(
                 dataEnd: dataEnd,
-                lag: min(maximumLag, peakGap + Self.slackSeconds),
+                lag: restingLag,
                 time: mediaTime,
-                rate: 1
+                rate: 1,
+                lead: isSparse ? usualGap * Self.sparseLeadWaits : 0
             )
             playout = start
             return start
         }
 
-        meanGap += (gap - meanGap) * 0.1
-        peakGap = max(gap, peakGap - (peakGap - meanGap) * 0.01)
-        let target = min(maximumLag, peakGap + Self.slackSeconds)
+        recentGaps = Array((recentGaps + [gap]).suffix(3))
+        let usual = usualGap
+        let isSettled = isSparse && recentGaps.count == 3
+        isSparse = usual > Self.longestCoveredGap * (isSettled ? Self.sparseReturn : 1)
 
         // The window stays where it is; only what lies ahead of it grows.
         // Past the lead-in the frame carries there is nothing to draw, so a
         // burst larger than that does move it.
         let lag = min(maximumLag, dataEnd - previous.displayEnd(at: mediaTime))
-        let rate = max(Self.slowestRate, min(Self.fastestRate, 1 + (lag - target) / Self.correctionSeconds))
-        let next = PlotScrollPlayout(dataEnd: dataEnd, lag: lag, time: mediaTime, rate: rate)
+        let rate: Double
+        let lead: Double
+        if isSparse {
+            meanGap = Self.frameSeconds
+            peakGap = meanGap
+            // Each sample comes in just past the right edge.
+            let correction = max(Self.correctionSeconds, usual)
+            rate = min(max(1 + (lag - restingLag) / correction, Self.sparseRates.lowerBound), Self.sparseRates.upperBound)
+            lead = usual * Self.sparseLeadWaits
+        } else {
+            meanGap += (gap - meanGap) * 0.1
+            peakGap = max(gap, peakGap - (peakGap - meanGap) * 0.01)
+            let target = min(maximumLag, peakGap + Self.slackSeconds)
+            rate = max(Self.slowestRate, min(Self.fastestRate, 1 + (lag - target) / Self.correctionSeconds))
+            lead = 0
+        }
+        // A window already past the data waits there; it never backs up.
+        let next = PlotScrollPlayout(dataEnd: dataEnd, lag: lag, time: mediaTime, rate: rate, lead: max(lead, -lag))
         playout = next
         return next
     }
@@ -2469,7 +2539,8 @@ private final class PlotScrollingTraceView: PlotPlatformView {
 
     /// Cuts the traces off at the plot's left and right edges.
     private let clipLayer = CALayer()
-    /// Holds the traces and slides right by the scroll's lag.
+    /// Holds the traces and slides right by the scroll's lag, or left when
+    /// the window is past the newest data.
     private let scrollLayer = CALayer()
     private var traceLayers: [CAShapeLayer] = []
     private var content: Content?
@@ -2561,20 +2632,23 @@ private final class PlotScrollingTraceView: PlotPlatformView {
     }
 
     /// Puts the layers where the window is now and lets Core Animation run
-    /// them on to where it ends at the newest data, which is where they rest.
+    /// them on to where the window stops, which is where they rest: at the
+    /// newest data, or past it for a stream with waits between its samples.
     private func startScrolling(_ scroll: PlotLiveScroll, plotWidth: CGFloat) {
         let now = CACurrentMediaTime()
         let lag = scroll.lag(at: now)
+        let restingLag = -scroll.playout.lead
         let rate = scroll.playout.rate
+        let offset = { (lag: Double) in CGFloat(lag / scroll.windowSeconds) * plotWidth }
 
         scrollLayer.removeAnimation(forKey: Self.motionKey)
-        scrollLayer.position = .zero
-        guard lag > 0, rate > 0, plotWidth > 0 else { return }
+        scrollLayer.position = CGPoint(x: offset(restingLag), y: 0)
+        guard lag > restingLag, rate > 0, plotWidth > 0 else { return }
 
         let animation = CABasicAnimation(keyPath: "position.x")
-        animation.fromValue = CGFloat(lag / scroll.windowSeconds) * plotWidth
-        animation.toValue = 0
-        animation.duration = lag / rate
+        animation.fromValue = offset(lag)
+        animation.toValue = offset(restingLag)
+        animation.duration = (lag - restingLag) / rate
         animation.timingFunction = CAMediaTimingFunction(name: .linear)
         // Timed from when the lag was read, not from when the transaction
         // reaches the render server, which on a busy main thread is later.
