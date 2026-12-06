@@ -210,6 +210,37 @@ extension PlatformDocumentAnchor: NSViewRepresentable {
 #else
 extension PlatformDocumentAnchor: UIViewRepresentable {
     final class Anchor: UIView {
+        fileprivate weak var log: DocumentLogHandle?
+        private var closeObserver: NSObjectProtocol?
+        private weak var observedDocument: UIDocument?
+
+        /// Watches for the document closing. Its object outlives the close
+        /// here, so the log cannot be left to go with it as on the Mac. A
+        /// close saves first, so nothing recorded goes with the log.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil, closeObserver == nil, let document = platformDocument else { return }
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: UIDocument.stateChangedNotification,
+                object: document,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.documentStateChanged() }
+            }
+            observedDocument = document
+        }
+
+        private func documentStateChanged() {
+            guard let observedDocument, observedDocument.documentState.contains(.closed) else { return }
+            log?.removeTemporaryLogFile()
+        }
+
+        isolated deinit {
+            if let closeObserver {
+                NotificationCenter.default.removeObserver(closeObserver)
+            }
+        }
+
         /// The document of the nearest document view controller above.
         var platformDocument: UIDocument? {
             var responder: UIResponder? = self
@@ -226,11 +257,13 @@ extension PlatformDocumentAnchor: UIViewRepresentable {
     func makeUIView(context: Context) -> Anchor {
         let anchor = Anchor(frame: .zero)
         anchor.isUserInteractionEnabled = false
+        anchor.log = log
         log.anchor = anchor
         return anchor
     }
 
     func updateUIView(_ anchor: Anchor, context: Context) {
+        anchor.log = log
         log.anchor = anchor
     }
 }

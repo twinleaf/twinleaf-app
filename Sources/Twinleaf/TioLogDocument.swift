@@ -21,7 +21,7 @@ struct TioLog: Sendable, Equatable {
     /// it until something is recorded.
     init(isLoadedFromFile: Bool = false, initialByteCount: Int = 0) {
         temporaryURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Twinleaf-\(UUID().uuidString)")
+            .appendingPathComponent("\(Self.fileNamePrefix)\(UUID().uuidString)")
             .appendingPathExtension("tio")
         self.isLoadedFromFile = isLoadedFromFile
         self.initialByteCount = initialByteCount
@@ -48,6 +48,31 @@ struct TioLog: Sendable, Equatable {
     func removeLogFile() {
         guard FileManager.default.fileExists(atPath: temporaryURL.path) else { return }
         try? FileManager.default.removeItem(at: temporaryURL)
+    }
+
+    private static let fileNamePrefix = "Twinleaf-"
+
+    /// Removes logs left by documents that never closed: the app was quit
+    /// with them open, was killed, or crashed. A document that closes
+    /// removes its own.
+    ///
+    /// Only logs untouched for a day go, so that a second copy of the app
+    /// running beside this one keeps the logs of its open documents.
+    static func removeAbandonedLogFiles(olderThan age: TimeInterval = 24 * 60 * 60) {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+        let cutoff = Date(timeIntervalSinceNow: -age)
+        let files = (try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for file in files
+        where file.pathExtension == "tio" && file.lastPathComponent.hasPrefix(fileNamePrefix) {
+            let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate
+            guard let modified, modified < cutoff else { continue }
+            try? fileManager.removeItem(at: file)
+        }
     }
 }
 
@@ -135,6 +160,13 @@ final class TioLogDocument: Document {
 
     init(configuration: URLDocumentConfiguration) {
         self.configuration = configuration
+    }
+
+    /// The log is the document's while it is open and nobody's after: what
+    /// was to be kept of it has been saved to the document's file by now.
+    isolated deinit {
+        TwinleafConsole.debug("[Twinleaf] document closed, removing \(log?.temporaryURL.path ?? "no log")")
+        log?.removeLogFile()
     }
 
     /// Settles what a document nothing was read into is: with no file to

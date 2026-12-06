@@ -17,6 +17,9 @@ struct TwinleafApp: App {
     init() {
         try? Tips.configure()
         SettingsSync.shared.start()
+        Task.detached(priority: .utility) {
+            TioLog.removeAbandonedLogFiles()
+        }
     }
 
     var body: some Scene {

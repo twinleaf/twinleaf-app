@@ -9,7 +9,10 @@ import Foundation
 /// only copies a fixed list of keys in both directions. What describes one
 /// machine or one sensor rather than the person stays put: serial-port
 /// options, remembered device URLs, panel visibility and widths, per-board
-/// layouts, the disk-space threshold, and profiling flags.
+/// layouts, the disk-space threshold, profiling flags, and whether a
+/// connection records from the start. Recording by default suits a Mac on a
+/// bench and not a phone, so choosing it on one must not turn it on on the
+/// other.
 @MainActor
 final class SettingsSync {
     static let shared = SettingsSync()
@@ -17,7 +20,6 @@ final class SettingsSync {
     static let syncedKeys: [String] = [
         ViewPreferenceKeys.defaultWindowSeconds,
         ViewPreferenceKeys.suppressCommHubDefaultPlot,
-        ViewPreferenceKeys.logOnStartup,
         ViewPreferenceKeys.logMessageLineLimit,
         ViewPreferenceKeys.captureAutoDelaySeconds,
         ViewPreferenceKeys.rpcFloatPrecisionPPM,

@@ -701,7 +701,11 @@ private struct RpcTerminalInputField: NSViewRepresentable {
         // The delegate keeps `terminal.input` equal to what the user typed, so
         // a difference here is a programmatic change (completion, history):
         // apply it and park the caret at the end.
-        if field.stringValue != terminal.input {
+        //
+        // Not while the delegate is handing over a keystroke, though. That
+        // write can bring an update before the terminal holds the new text,
+        // and the field would be put back to what it held a keystroke ago.
+        if !context.coordinator.isReportingEdit, field.stringValue != terminal.input {
             field.stringValue = terminal.input
             if let editor = field.currentEditor() {
                 let end = (terminal.input as NSString).length
@@ -718,6 +722,8 @@ private struct RpcTerminalInputField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var terminal: RpcTerminal
         var lastFocusRequest = 0
+        /// True while what was typed is being written to the terminal.
+        var isReportingEdit = false
 
         init(terminal: RpcTerminal) {
             self.terminal = terminal
@@ -732,6 +738,8 @@ private struct RpcTerminalInputField: NSViewRepresentable {
 
         func controlTextDidChange(_ obj: Notification) {
             guard let field = obj.object as? NSTextField else { return }
+            isReportingEdit = true
+            defer { isReportingEdit = false }
             if terminal.input != field.stringValue {
                 terminal.input = field.stringValue
             }
