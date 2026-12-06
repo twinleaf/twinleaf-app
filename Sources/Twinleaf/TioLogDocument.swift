@@ -120,7 +120,16 @@ struct TioLogWriter: DocumentWriter {
             try fileManager.copyItem(at: source, to: destination)
             return
         }
-        // On iOS it is the document itself. The copy is made beside it and
+        // On iOS it is the document itself, and closing a log that was only
+        // looked at saves it too. A file that already holds the log is left
+        // as it is, with its date. Sizes are compared first: a log only
+        // ever grows, so the contents are read only when nothing was added.
+        let destinationSize = try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        if destinationSize == snapshot.logByteCount,
+           fileManager.contentsEqual(atPath: source.path, andPath: destination.path) {
+            return
+        }
+        // Otherwise the copy is made beside it and
         // swapped in whole, so a copy that fails leaves the document as it
         // was, and the swap keeps what the file is tagged with.
         let scratchDirectory = try fileManager.url(
