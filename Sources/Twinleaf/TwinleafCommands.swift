@@ -7,7 +7,7 @@ import SwiftUI
 
 struct TwinleafCommands: Commands {
     var body: some Commands {
-        CommandGroup(after: .saveItem) {
+        CommandGroup(replacing: .importExport) {
             Button("Export...") {
                 postCommand(.showExportPanel)
             }

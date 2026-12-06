@@ -221,7 +221,7 @@
         "INFOPLIST_FILE[sdk=xrsimulator*]": "Packaging/TwinleafPad-Info.plist",
         "INFOPLIST_KEY_CFBundleDisplayName": "Twinleaf",
         "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.productivity",
-        "IPHONEOS_DEPLOYMENT_TARGET": "26.0",
+        "IPHONEOS_DEPLOYMENT_TARGET": "27.0",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",
           "@executable_path/../Frameworks",
@@ -258,7 +258,7 @@
           "$(inherited)",
           "$(BUILT_PRODUCTS_DIR)",
         ],
-        "MACOSX_DEPLOYMENT_TARGET": "26.0",
+        "MACOSX_DEPLOYMENT_TARGET": "27.0",
         "MARKETING_VERSION": "1.1",
         "OTHER_LDFLAGS[sdk=iphoneos*]": [
           "$(inherited)",
@@ -311,7 +311,7 @@
         "SWIFT_EMIT_LOC_STRINGS": "YES",
         "SWIFT_VERSION": "6.0",
         "TARGETED_DEVICE_FAMILY": "1,2,7",
-        "XROS_DEPLOYMENT_TARGET": "26.0",
+        "XROS_DEPLOYMENT_TARGET": "27.0",
       },
     }, {
       "name": "TwinleafQuickLook",
@@ -339,7 +339,7 @@
           "@executable_path/../Frameworks",
           "@executable_path/../../../../Frameworks",
         ],
-        "MACOSX_DEPLOYMENT_TARGET": "26.0",
+        "MACOSX_DEPLOYMENT_TARGET": "27.0",
         "MARKETING_VERSION": "1.1",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.twinleaf.Twinleaf.QuickLook",
         "PRODUCT_NAME": "$(TARGET_NAME)",
@@ -367,7 +367,7 @@
         "CURRENT_PROJECT_VERSION": "3",
         "GENERATE_INFOPLIST_FILE": "NO",
         "INFOPLIST_FILE": "Packaging/TwinleafLiveActivity-Info.plist",
-        "IPHONEOS_DEPLOYMENT_TARGET": "26.0",
+        "IPHONEOS_DEPLOYMENT_TARGET": "27.0",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",
           "@executable_path/Frameworks",
@@ -400,7 +400,7 @@
         "CURRENT_PROJECT_VERSION": "2",
         "DEAD_CODE_STRIPPING": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",
-        "MACOSX_DEPLOYMENT_TARGET": "26.0",
+        "MACOSX_DEPLOYMENT_TARGET": "27.0",
         "MARKETING_VERSION": "1.1",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.twinleaf.Twinleaf.Tests",
         "PRODUCT_NAME": "$(TARGET_NAME)",

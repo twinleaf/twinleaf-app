@@ -4,24 +4,32 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-private final class TioLogBacking: @unchecked Sendable {
+/// A document's log while the document is open: a file of its own in the
+/// temporary directory, which the Rust core records into and reads back.
+///
+/// The log is never held in memory here. Opening a `.tio` copies the file to
+/// this one and saving copies this one out, both away from the main actor,
+/// and on a volume that can clone files neither moves any data.
+struct TioLog: Sendable, Equatable {
     let temporaryURL: URL
+    /// True for a log that was read from the document's file.
+    let isLoadedFromFile: Bool
+    /// How much the document's file held when it was read.
+    let initialByteCount: Int
 
-    init(initialData: Data = Data()) {
+    /// A log for a document that has nothing in it yet. No file is made for
+    /// it until something is recorded.
+    init(isLoadedFromFile: Bool = false, initialByteCount: Int = 0) {
         temporaryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("Twinleaf-\(UUID().uuidString)")
             .appendingPathExtension("tio")
-
-        writeInitialData(initialData)
-
-        TwinleafConsole.debug("[Twinleaf] document temporary log: \(temporaryURL.path)")
+        self.isLoadedFromFile = isLoadedFromFile
+        self.initialByteCount = initialByteCount
     }
 
-    func readData() throws -> Data {
-        guard FileManager.default.fileExists(atPath: temporaryURL.path) else {
-            return Data()
-        }
-        return try Data(contentsOf: temporaryURL)
+    /// True for a recording that was opened to be looked at, not added to.
+    var shouldOpenForInspection: Bool {
+        isLoadedFromFile && initialByteCount > 0
     }
 
     func ensureLogFile() {
@@ -41,73 +49,149 @@ private final class TioLogBacking: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: temporaryURL.path) else { return }
         try? FileManager.default.removeItem(at: temporaryURL)
     }
+}
 
-    private func writeInitialData(_ data: Data) {
-        if data.isEmpty {
-            _ = FileManager.default.createFile(atPath: temporaryURL.path, contents: Data())
-        } else {
-            try? data.write(to: temporaryURL, options: .atomic)
+/// Opens a `.tio` file by copying it to a log of the document's own.
+struct TioLogReader: DocumentReader {
+    @concurrent
+    func read(from source: sending URL, progress: consuming Subprogress) async throws -> sending TioLog {
+        let isScoped = source.startAccessingSecurityScopedResource()
+        defer {
+            if isScoped { source.stopAccessingSecurityScopedResource() }
         }
+        let byteCount = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let log = TioLog(isLoadedFromFile: true, initialByteCount: byteCount)
+        // An empty file is a document nothing has been recorded into yet.
+        // Its log is made when recording starts.
+        if byteCount > 0 {
+            try FileManager.default.copyItem(at: source, to: log.temporaryURL)
+        }
+        TwinleafConsole.debug("[Twinleaf] opened \(byteCount) byte(s) into \(log.temporaryURL.path)")
+        return log
     }
 }
 
-struct TioLogDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.twinleafTIO] }
-    static var writableContentTypes: [UTType] { [.twinleafTIO] }
+/// Saves a document by copying its log out.
+struct TioLogWriter: DocumentWriter {
+    @concurrent
+    func write(
+        snapshot: sending TioLog,
+        to destination: sending URL,
+        previous: sending TioLog?,
+        progress: consuming Subprogress
+    ) async throws {
+        let fileManager = FileManager.default
+        let source = snapshot.temporaryURL
+        TwinleafConsole.debug("[Twinleaf] saving \(snapshot.logByteCount) byte(s) from \(source.path)")
 
-    private var backing: TioLogBacking
-    private var changeRevision: UInt64 = 0
-    let isLoadedFromFile: Bool
-    let initialByteCount: Int
+        // Nothing recorded: the document is an empty file.
+        guard fileManager.fileExists(atPath: source.path) else {
+            try Data().write(to: destination, options: .atomic)
+            return
+        }
+        // On the Mac the destination is a new file beside the document,
+        // which the system then moves into place.
+        guard fileManager.fileExists(atPath: destination.path) else {
+            try fileManager.copyItem(at: source, to: destination)
+            return
+        }
+        // On iOS it is the document itself. The copy is made beside it and
+        // swapped in whole, so a copy that fails leaves the document as it
+        // was, and the swap keeps what the file is tagged with.
+        let scratchDirectory = try fileManager.url(
+            for: .itemReplacementDirectory,
+            in: .userDomainMask,
+            appropriateFor: destination,
+            create: true
+        )
+        defer { try? fileManager.removeItem(at: scratchDirectory) }
+        let scratch = scratchDirectory.appendingPathComponent(destination.lastPathComponent)
+        try fileManager.copyItem(at: source, to: scratch)
+        _ = try fileManager.replaceItemAt(destination, withItemAt: scratch)
+    }
+}
 
-    var shouldOpenForInspection: Bool {
-        isLoadedFromFile && initialByteCount > 0
+/// A `.tio` log open in a window: a recording in progress, or a saved one
+/// being looked at.
+///
+/// The document is there before its log is. A file is read away from the
+/// main actor, and until that is done, or it is settled that there is no
+/// file to read, `log` is nil and the window shows nothing of the document.
+@MainActor
+@Observable
+final class TioLogDocument: Document {
+    nonisolated static var readableContentTypes: [UTType] { [.twinleafTIO] }
+    nonisolated static var writableContentTypes: [UTType] { [.twinleafTIO] }
+
+    /// The document's log, once it is known which it is: the one read from
+    /// the file, or a new one for a document that has no file.
+    private(set) var log: TioLog?
+
+    @ObservationIgnored private let configuration: URLDocumentConfiguration
+
+    /// Where the document is kept, once it is kept somewhere. It follows a
+    /// rename and a save elsewhere.
+    var fileURL: URL? { configuration.fileURL }
+
+    init(configuration: URLDocumentConfiguration) {
+        self.configuration = configuration
     }
 
-    var temporaryLogURL: URL {
-        backing.temporaryURL
+    /// Settles what a document nothing was read into is: with no file to
+    /// read it is a new one, and gets a new log. Asked once the window is
+    /// up and not as the document is made, when the Mac may not yet have
+    /// said where an existing document's file is.
+    func startNewLogIfThereIsNoFile() {
+        guard log == nil, !hasUnreadFile else { return }
+        log = TioLog()
     }
 
-    func ensureTemporaryLogFile() {
-        backing.ensureLogFile()
+    /// Whether there is a file whose contents have not arrived yet.
+    private var hasUnreadFile: Bool {
+        guard log == nil, let fileURL else { return false }
+        return FileManager.default.fileExists(atPath: fileURL.path)
     }
 
-    func removeTemporaryLogFile() {
-        backing.removeLogFile()
+    // MARK: Reading
+
+    nonisolated func reader(configuration: sending ReadConfiguration) -> sending TioLogReader {
+        TioLogReader()
     }
 
-    /// Whether nothing has been recorded yet, so the log can be discarded
-    /// without losing data.
-    var temporaryLogIsEmpty: Bool {
-        backing.logByteCount == 0
+    func apply(snapshot: sending TioLog, previous: sending TioLog?) async throws {
+        // A recording under way is the document, whatever its file has
+        // become since: it is not given up for what was read again. A log
+        // that was only being looked at, or has nothing in it, is.
+        if let log, !log.shouldOpenForInspection, log.logByteCount > 0 {
+            snapshot.removeLogFile()
+            return
+        }
+        let replaced = log
+        log = snapshot
+        replaced?.removeLogFile()
     }
 
-    init(data: Data = Data()) {
-        backing = TioLogBacking(initialData: data)
-        isLoadedFromFile = false
-        initialByteCount = data.count
+    // MARK: Writing
+
+    nonisolated func writer(configuration: sending WriteConfiguration) -> sending TioLogWriter {
+        TioLogWriter()
     }
 
-    init(importedData data: Data) {
-        backing = TioLogBacking(initialData: data)
-        isLoadedFromFile = true
-        initialByteCount = data.count
-    }
-
-    init(configuration: ReadConfiguration) throws {
-        let data = configuration.file.regularFileContents ?? Data()
-        backing = TioLogBacking(initialData: data)
-        isLoadedFromFile = true
-        initialByteCount = data.count
-    }
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        let data = try backing.readData()
-        TwinleafConsole.debug("[Twinleaf] saving \(data.count) byte(s) from \(backing.temporaryURL.path)")
-        return FileWrapper(regularFileWithContents: data)
-    }
-
-    mutating func markLogUpdated() {
-        changeRevision &+= 1
+    func snapshot(contentType: UTType) async throws -> sending TioLog {
+        if let log {
+            return log
+        }
+        // Asked before anything was read. On iOS and visionOS that is how a
+        // new document's file comes to be: the document is made for a file
+        // that is not there yet and is at once asked what to put in it. A
+        // file that is there and not read yet is never written over.
+        if hasUnreadFile {
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSLocalizedFailureReasonErrorKey: "The log has not finished opening.",
+            ])
+        }
+        let log = TioLog()
+        self.log = log
+        return log
     }
 }

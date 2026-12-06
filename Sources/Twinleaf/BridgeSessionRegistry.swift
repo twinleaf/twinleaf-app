@@ -10,37 +10,30 @@ import Foundation
 /// the parent document's `sessionID` and the popout view looks the bridge up
 /// here.
 ///
-/// Holds the bridge weakly: the parent `DocumentWindowContent` owns it via
-/// `@StateObject`, and the popout's `@ObservedObject` keeps it alive while
-/// the popout is open. When both go away the registry entry becomes nil
-/// naturally.
+/// Holds the bridge weakly: the parent `DocumentWindowContent` owns it in
+/// its `@State`, and the popout's view keeps it alive while the popout is
+/// open. When both go away the registry entry becomes nil naturally.
 ///
-/// Thread-safe via an internal lock so the bridge's `deinit` (which may run
-/// off the main actor) can unregister without isolation hopping. Lookup is
-/// gated to `@MainActor` since the bridge it returns is main-isolated.
-final class BridgeSessionRegistry: @unchecked Sendable {
+/// Everything here is on the main actor, as the bridge is. The bridge's
+/// `deinit` is isolated to it too, so it unregisters without a lock.
+@MainActor
+final class BridgeSessionRegistry {
     static let shared = BridgeSessionRegistry()
 
-    private let lock = NSLock()
     private var entries: [UUID: WeakBridge] = [:]
 
     private init() {}
 
     func register(_ bridge: BridgeClient) {
-        let id = bridge.sessionID
-        lock.lock(); defer { lock.unlock() }
-        entries[id] = WeakBridge(bridge: bridge)
+        entries[bridge.sessionID] = WeakBridge(bridge: bridge)
     }
 
     func unregister(sessionID: UUID) {
-        lock.lock(); defer { lock.unlock() }
         entries.removeValue(forKey: sessionID)
     }
 
-    @MainActor
     func bridge(for sessionID: UUID) -> BridgeClient? {
-        lock.lock(); defer { lock.unlock() }
-        return entries[sessionID]?.bridge
+        entries[sessionID]?.bridge
     }
 }
 

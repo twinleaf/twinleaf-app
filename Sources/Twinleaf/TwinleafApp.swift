@@ -21,11 +21,10 @@ struct TwinleafApp: App {
 
     var body: some Scene {
         #if os(macOS)
-        DocumentGroup(newDocument: TioLogDocument()) { configuration in
-            DocumentWindow(
-                document: configuration.$document,
-                fileURL: configuration.fileURL
-            )
+        DocumentGroup { document in
+            DocumentWindow(document: document)
+        } makeDocument: { configuration, _ in
+            TioLogDocument(configuration: configuration)
         }
         .commands {
             TwinleafCommands()
@@ -42,11 +41,10 @@ struct TwinleafApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         #else
-        DocumentGroup(newDocument: TioLogDocument()) { configuration in
-            DocumentWindow(
-                document: configuration.$document,
-                fileURL: configuration.fileURL
-            )
+        DocumentGroup { document in
+            DocumentWindow(document: document)
+        } makeDocument: { configuration, _ in
+            TioLogDocument(configuration: configuration)
         }
         .commands {
             TwinleafCommands()

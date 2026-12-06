@@ -2,7 +2,7 @@
 
 Twinleaf is a native SwiftUI document app for plotting and logging Twinleaf sensor data.
 
-The macOS app currently targets macOS 26 or newer on Apple Silicon (the project builds arm64 only) so it can use the latest SwiftUI app and toolbar controls. The iPad app is an active port of the same document and plotting surface.
+The macOS app currently targets macOS 27 or newer on Apple Silicon (the project builds arm64 only) so it can use the latest SwiftUI app and toolbar controls. The iPad app is an active port of the same document and plotting surface.
 
 The app links against Rust for the Twinleaf hardware boundary:
 
@@ -34,8 +34,8 @@ This keeps the app native while keeping the hardware boundary in Rust, without a
 ## Build
 
 The `Twinleaf.xcodeproj` project is the single source of truth. Open it in
-Xcode 26 or later and run the `Twinleaf` scheme (⌘R); the app targets macOS 26
-and iOS 26. The scheme's run-script phase compiles the vendored Rust core and
+Xcode 27 or later and run the `Twinleaf` scheme (⌘R); the app targets macOS 27,
+iOS 27 and visionOS 27. The scheme's run-script phase compiles the vendored Rust core and
 embeds it in the bundle, so there is nothing to build by hand.
 
 The `Makefile` is just that same build from the command line — plain

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SwiftUI
+import Synchronization
 import Foundation
 import QuartzCore
 import UniformTypeIdentifiers
@@ -317,7 +318,7 @@ struct PlotCanvas: View {
     @AppStorage(ViewPreferenceKeys.yAxisHysteresis) private var yAxisHysteresis = PlotAxisHysteresis.defaultFraction
     @AppStorage(ViewPreferenceKeys.fftAxisHysteresis) private var fftAxisHysteresis = PlotAxisHysteresis.defaultFraction
     @State private var cursorLocation: CGPoint?
-    @ObservedObject private var cursorModifiers = PlotCursorModifiers.shared
+    private let cursorModifiers = PlotCursorModifiers.shared
     @State private var isPlotDropTargeted = false
 #if os(macOS)
     /// Set where the graph sits in a stack it can be rearranged in.
@@ -3243,10 +3244,11 @@ struct CursorSelection {
 /// sample nearest the pointer; holding Option frees it, so it reads the axes
 /// at the pointer itself — for a level between samples or off the trace.
 @MainActor
-final class PlotCursorModifiers: ObservableObject {
+@Observable
+final class PlotCursorModifiers {
     static let shared = PlotCursorModifiers()
 
-    @Published private(set) var freesCursor = false
+    private(set) var freesCursor = false
 
     private init() {
 #if os(macOS)
@@ -3371,20 +3373,19 @@ extension PlotTracePalette {
         var defaults: [String]
         var colors: [Color]
     }
-    nonisolated(unsafe) private static var paletteCache: PaletteCache?
-    private static let paletteCacheLock = NSLock()
+    private static let paletteCache = Mutex<PaletteCache?>(nil)
 
     static func colors(from rawValue: String, defaults: [String] = PlotTracePalette.defaultHexColors) -> [Color] {
-        paletteCacheLock.lock()
-        defer { paletteCacheLock.unlock() }
-        if let cache = paletteCache,
-           cache.rawValue == rawValue,
-           cache.defaults == defaults {
-            return cache.colors
+        paletteCache.withLock { cache in
+            if let cache,
+               cache.rawValue == rawValue,
+               cache.defaults == defaults {
+                return cache.colors
+            }
+            let resolved = hexColors(from: rawValue, defaults: defaults).map { Color(plotTraceHex: $0) }
+            cache = PaletteCache(rawValue: rawValue, defaults: defaults, colors: resolved)
+            return resolved
         }
-        let resolved = hexColors(from: rawValue, defaults: defaults).map { Color(plotTraceHex: $0) }
-        paletteCache = PaletteCache(rawValue: rawValue, defaults: defaults, colors: resolved)
-        return resolved
     }
 
     static func hexString(from color: Color, in environment: EnvironmentValues) -> String {
@@ -3439,8 +3440,7 @@ struct CursorTimeIndicatorIcon: View {
 private enum PlotProfiler {
     private static let logIntervalNanos: UInt64 = 500_000_000
     private static let slowThresholdMs: Double = 4
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var lastLogByName: [String: UInt64] = [:]
+    private static let lastLogByName = Mutex<[String: UInt64]>([:])
 
     static let enabled: Bool = {
         let value = ProcessInfo.processInfo.environment["TWINLEAF_PLOT_PROFILE"]?.lowercased()
@@ -3461,13 +3461,14 @@ private enum PlotProfiler {
         let now = DispatchTime.now().uptimeNanoseconds
         let elapsedMs = Double(now - start) / 1_000_000
 
-        lock.lock()
-        let lastLog = lastLogByName[name] ?? 0
-        let shouldLog = elapsedMs >= slowThresholdMs || now - lastLog >= logIntervalNanos
-        if shouldLog {
-            lastLogByName[name] = now
+        let shouldLog = lastLogByName.withLock { lastLogByName in
+            let lastLog = lastLogByName[name] ?? 0
+            let shouldLog = elapsedMs >= slowThresholdMs || now - lastLog >= logIntervalNanos
+            if shouldLog {
+                lastLogByName[name] = now
+            }
+            return shouldLog
         }
-        lock.unlock()
 
         guard shouldLog else { return }
         fputs(

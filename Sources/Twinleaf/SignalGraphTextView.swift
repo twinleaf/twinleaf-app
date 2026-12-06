@@ -252,7 +252,7 @@ extension SignalGraphTextCoordinator: NSTextViewDelegate {
 
 /// The text of a signal graph, coloured as the outline says.
 struct SignalGraphTextView: NSViewRepresentable {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
 
     func makeCoordinator() -> SignalGraphTextCoordinator {
         SignalGraphTextCoordinator(model: model)
@@ -302,7 +302,7 @@ extension SignalGraphTextCoordinator: UITextViewDelegate {
 
 /// The text of a signal graph, coloured as the outline says.
 struct SignalGraphTextView: UIViewRepresentable {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
 
     func makeCoordinator() -> SignalGraphTextCoordinator {
         SignalGraphTextCoordinator(model: model)

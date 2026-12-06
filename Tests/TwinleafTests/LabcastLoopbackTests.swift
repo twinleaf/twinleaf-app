@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import XCTest
+import Testing
 
 /// A publisher on 127.0.0.1 fed with synthetic sample packets, and a viewer
 /// connected to it through `RemoteSessionSource`, the type the app's remote
 /// session reads from.
-final class LabcastLoopbackTests: XCTestCase {
+struct LabcastLoopbackTests {
     private static let samplesPerPacket = 4
     private static let packetsPerFrame = 8
     private static let samplesPerStream = 20_000
@@ -64,7 +64,7 @@ final class LabcastLoopbackTests: XCTestCase {
 
     /// Fails instead of hanging if frames stop arriving: cancelling the body
     /// ends its wait on the event stream.
-    func testEverySampleArrivesInOrder() async throws {
+    @Test func everySampleArrivesInOrder() async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { try await Self.runLoopback() }
             group.addTask {
@@ -120,8 +120,8 @@ final class LabcastLoopbackTests: XCTestCase {
             case .state: break
             }
         }
-        XCTAssertEqual(receivedInfo, info)
-        XCTAssertEqual(receivedMetadata, metadata)
+        #expect(receivedInfo == info)
+        #expect(receivedMetadata == metadata)
 
         // Publish as the Rust core does: sample packets gathered per stream
         // into frames, the streams interleaved, in the core's own framing.
@@ -145,8 +145,8 @@ final class LabcastLoopbackTests: XCTestCase {
                 var wire = Data([SharedSessionFrame.Kind.samples.rawValue, stream, 1, 0])
                 wire.append(contentsOf: "/".utf8)
                 wire.append(packets)
-                let frame = try XCTUnwrap(SharedSessionFrame(wire))
-                XCTAssertEqual(frame.topic, "tio/samples/root/\(stream)")
+                let frame = try #require(SharedSessionFrame(wire))
+                #expect(frame.topic == "tio/samples/root/\(stream)")
                 publisher.publish(frame)
                 frameCount += 1
             }
@@ -166,23 +166,23 @@ final class LabcastLoopbackTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(receivedFrames, frameCount)
+        #expect(receivedFrames == frameCount)
         for stream in Self.streams {
-            XCTAssertEqual(received[stream]?.count, Self.samplesPerStream)
-            XCTAssertEqual(received[stream], expected[stream], "stream \(stream) differs or is out of order")
+            #expect(received[stream]?.count == Self.samplesPerStream)
+            #expect(received[stream] == expected[stream], "stream \(stream) differs or is out of order")
         }
     }
 
-    func testFramingOfTheCoreIsDecoded() {
+    @Test func framingOfTheCoreIsDecoded() {
         var wire = Data([2, 3, 4, 0])
         wire.append(contentsOf: "/0/1".utf8)
         wire.append(contentsOf: [9, 8, 7])
         let frame = SharedSessionFrame(wire)
-        XCTAssertEqual(frame, SharedSessionFrame(kind: .samples, route: "/0/1", stream: 3, packets: Data([9, 8, 7])))
-        XCTAssertEqual(frame?.topic, "tio/samples/0.1/3")
-        XCTAssertEqual(SharedSessionFrame(Data([1, 0, 0, 0]))?.topic, "tio/metadata")
-        XCTAssertEqual(SharedSessionFrame(Data([3, 0, 0, 0, 5]))?.topic, "tio/packets")
-        XCTAssertNil(SharedSessionFrame(Data([9, 0, 0, 0])))
-        XCTAssertNil(SharedSessionFrame(Data([2, 1, 9, 0, 47])))
+        #expect(frame == SharedSessionFrame(kind: .samples, route: "/0/1", stream: 3, packets: Data([9, 8, 7])))
+        #expect(frame?.topic == "tio/samples/0.1/3")
+        #expect(SharedSessionFrame(Data([1, 0, 0, 0]))?.topic == "tio/metadata")
+        #expect(SharedSessionFrame(Data([3, 0, 0, 0, 5]))?.topic == "tio/packets")
+        #expect(SharedSessionFrame(Data([9, 0, 0, 0])) == nil)
+        #expect(SharedSessionFrame(Data([2, 1, 9, 0, 47])) == nil)
     }
 }

@@ -54,13 +54,6 @@ final class LoggingSessionMonitor {
         #endif
     }
 
-    /// For a bridge's `deinit`, which may run off the main actor.
-    nonisolated static func sessionClosed(_ sessionID: UUID) {
-        Task { @MainActor in
-            LoggingSessionMonitor.shared.setLogging(false, sessionID: sessionID, deviceName: "")
-        }
-    }
-
     private func updateKeepAwake() {
         let shouldStayAwake = !liveSessions.isEmpty
         #if os(macOS)
@@ -85,15 +78,16 @@ final class LoggingSessionMonitor {
 /// the Rust core and never pass through here, so a hot or power-saving device
 /// still records every packet; the graphs just refresh less often.
 @MainActor
-final class PlotRefreshGovernor: ObservableObject {
+@Observable
+final class PlotRefreshGovernor {
     static let shared = PlotRefreshGovernor()
 
     /// The least time between redraws of one live graph; zero means every
     /// frame the core sends is drawn.
-    @Published private(set) var minimumPlotInterval: TimeInterval = 0
+    private(set) var minimumPlotInterval: TimeInterval = 0
     /// Why redraws are being held back, for the status bar; nil when they
     /// are not.
-    @Published private(set) var reason: String?
+    private(set) var reason: String?
 
     private init() {
         let center = NotificationCenter.default
@@ -330,11 +324,18 @@ final class LoggingBackgroundTask {
             title: Self.title,
             subtitle: subtitle
         )
-        do {
-            try BGTaskScheduler.shared.submit(request)
-            requestedIdentifier = identifier
-        } catch {
-            TwinleafConsole.debug("[Twinleaf] background logging task not granted: \(error)")
+        // The request counts as held from here on: the scheduler answers
+        // on a queue of its own, and may start the task before it does.
+        requestedIdentifier = identifier
+        Task {
+            do {
+                try await BGTaskScheduler.shared.submitTaskRequest(request)
+            } catch {
+                TwinleafConsole.debug("[Twinleaf] background logging task not granted: \(error)")
+                if requestedIdentifier == identifier {
+                    requestedIdentifier = nil
+                }
+            }
         }
     }
 

@@ -139,7 +139,7 @@ struct SignalGraphLayout: Equatable {
 /// The graph the text describes, and under it the node that is selected and
 /// the params.
 struct SignalGraphCanvasPane: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
 
     var body: some View {
         VStack(spacing: 0) {
@@ -157,7 +157,7 @@ struct SignalGraphCanvasPane: View {
 }
 
 private struct SignalGraphCanvas: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
 
     var body: some View {
         let layout = SignalGraphLayout(nodes: model.drawn.nodes)
@@ -197,7 +197,7 @@ private struct SignalGraphCanvas: View {
 
 /// The nodes and wires of a graph, at the size the layout gives them.
 private struct SignalGraphDrawing: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
     let layout: SignalGraphLayout
 
     var body: some View {
@@ -332,7 +332,7 @@ private struct SignalGraphNodeView: View {
 
 /// What can be done to a node. Each is an edit of the text.
 private struct SignalGraphNodeActions: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
     let node: SignalGraphOutline.Node
 
     var body: some View {
@@ -358,7 +358,7 @@ private struct SignalGraphNodeActions: View {
 
 /// The selected node, with what it carries and what can be done to it.
 private struct SignalGraphNodeInspector: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
     let node: SignalGraphOutline.Node
 
     var body: some View {
@@ -405,7 +405,7 @@ private struct SignalGraphNodeInspector: View {
 /// The spec's params. Dragging one rewrites its number in the text, which
 /// is all that setting it from anywhere else does either.
 private struct SignalGraphParamList: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
 
     var body: some View {
         VStack(spacing: 6) {

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -309,7 +308,8 @@ protocol SignalGraphTextPort: AnyObject {
 /// every gesture on it is a splice of the text between offsets the outline
 /// hands out. Nothing is ever written back from the graph.
 @MainActor
-final class SignalGraphEditorModel: ObservableObject {
+@Observable
+final class SignalGraphEditorModel {
     /// How things stand between the text here and the graph that is running.
     enum Link: Equatable {
         /// No graph is running in this session, and none is asked for.
@@ -326,22 +326,21 @@ final class SignalGraphEditorModel: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var text: String
-    @Published private(set) var outline: SignalGraphOutline
+    private(set) var text: String
+    private(set) var outline: SignalGraphOutline
     /// The outline of the last text that checked. The canvas draws this
     /// one, so that the graph does not fall apart at every keystroke that
     /// leaves a call half written.
-    @Published private(set) var drawn: SignalGraphOutline
-    @Published private(set) var selectedNodeID: String?
-    @Published private(set) var link: Link = .offline
+    private(set) var drawn: SignalGraphOutline
+    private(set) var selectedNodeID: String?
+    private(set) var link: Link = .offline
     /// The text the graph is running, as last read from it or put to it.
-    @Published private(set) var runningText: String?
+    private(set) var runningText: String?
 
     let bridge: BridgeClient
-    weak var port: SignalGraphTextPort?
+    @ObservationIgnored weak var port: SignalGraphTextPort?
 
-    private var applyTask: Task<Void, Never>?
-    private var logObservation: AnyCancellable?
+    @ObservationIgnored private var applyTask: Task<Void, Never>?
     private var isApplying = false
     /// Whether the text has been changed here since it was last the
     /// session's. A graph that comes up with another text does not replace
@@ -357,7 +356,7 @@ final class SignalGraphEditorModel: ObservableObject {
     /// Set while the text view's selection is being moved to a node, or
     /// moves because of a splice, so that the move does not pick a node of
     /// its own.
-    private var isRevealing = false
+    @ObservationIgnored private var isRevealing = false
 
     init(bridge: BridgeClient) {
         self.bridge = bridge
@@ -373,11 +372,6 @@ final class SignalGraphEditorModel: ObservableObject {
         )
         self.outline = outline
         drawn = outline
-        // What the graph says arrives when it will, after the text that
-        // provoked it was taken. Whoever shows it must look again then.
-        logObservation = bridge.$logMessages.dropFirst().sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
     }
 
     /// Whether the graph drawn is of an earlier text, the one here having
@@ -406,7 +400,9 @@ final class SignalGraphEditorModel: ObservableObject {
     }
 
     /// What the running graph has said since the last text was put to it:
-    /// why it refused one, or what it found the sensors to be.
+    /// why it refused one, or what it found the sensors to be. It arrives
+    /// when it will, after the text that provoked it was taken; read from
+    /// the bridge's log, this changes for whoever shows it when that does.
     var deviceMessages: [LogMessage] {
         guard let route else { return [] }
         // It also notes every text it takes and every param set. Those are
@@ -841,7 +837,7 @@ struct SignalGraphEditorScene: View {
 /// in view while the graph is changed, and over the document where it has
 /// not.
 struct SignalGraphEditorOpener: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     /// Whether a command posted from a menu is meant for this document.
     let receives: (Notification) -> Bool
     @Environment(\.openWindow) private var openWindow
@@ -1026,10 +1022,31 @@ private struct DocumentSceneNote: UIViewRepresentable {
 
 /// Text on one side, the graph it describes on the other.
 struct SignalGraphEditorView: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     /// Closes the editor, where it is shown over its document.
     var done: (() -> Void)?
-    @StateObject private var model: SignalGraphEditorModel
+    /// Made as the editor appears and not as an initial value: that would
+    /// read the text again every time this view is made.
+    @State private var model: SignalGraphEditorModel?
+
+    var body: some View {
+        ZStack {
+            if let model {
+                SignalGraphEditorContent(bridge: bridge, done: done, model: model)
+            }
+        }
+        .onAppear {
+            if model == nil {
+                model = SignalGraphEditorModel(bridge: bridge)
+            }
+        }
+    }
+}
+
+private struct SignalGraphEditorContent: View {
+    let bridge: BridgeClient
+    var done: (() -> Void)?
+    let model: SignalGraphEditorModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var compactPane = CompactPane.text
@@ -1041,12 +1058,6 @@ struct SignalGraphEditorView: View {
         case graph = "Graph"
 
         var id: String { rawValue }
-    }
-
-    init(bridge: BridgeClient, done: (() -> Void)? = nil) {
-        self.bridge = bridge
-        self.done = done
-        _model = StateObject(wrappedValue: SignalGraphEditorModel(bridge: bridge))
     }
 
     var body: some View {
@@ -1186,26 +1197,28 @@ struct SignalGraphEditorView: View {
 }
 
 /// A signal graph's text as a file to save.
-struct SignalGraphTextFile: FileDocument {
-    static let readableContentTypes: [UTType] = [.plainText]
+final class SignalGraphTextFile: WritableDocument, Sendable {
+    static let writableContentTypes: [UTType] = [.plainText]
 
-    var text: String
+    let text: String
 
     init(text: String) {
         self.text = text
     }
 
-    init(configuration: ReadConfiguration) throws {
-        text = String(decoding: configuration.file.regularFileContents ?? Data(), as: UTF8.self)
+    func writer(configuration: sending WriteConfiguration) -> sending FileWrapperDocumentWriter<String> {
+        FileWrapperDocumentWriter(configuration) { text, _ in
+            FileWrapper(regularFileWithContents: Data(text.utf8))
+        }
     }
 
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: Data(text.utf8))
+    func snapshot(contentType: UTType) async throws -> sending String {
+        text
     }
 }
 
 private struct SignalGraphEditorToolbar: ToolbarContent {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
     /// Whether the menus of what there is to add show their names.
     let titled: Bool
     @Binding var showingOpenPanel: Bool
@@ -1251,11 +1264,11 @@ private struct SignalGraphEditorToolbar: ToolbarContent {
 /// source that reads it.
 ///
 /// The list is flat, a section to a stream. A menu within the menu would
-/// be tidier, but the model publishes whenever the session logs, which
-/// rebuilds an open menu, and a submenu that is rebuilt while it is open
-/// no longer acts when one of its items is chosen.
+/// be tidier, but the menu is rebuilt whenever the outline is read
+/// again, and a submenu that is rebuilt while it is open no longer acts
+/// when one of its items is chosen.
 private struct SignalGraphSourcesMenu: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
     let titled: Bool
 
     var body: some View {
@@ -1295,7 +1308,7 @@ private struct SignalGraphSourcesMenu: View {
 /// are written to suit it, and choosing one puts it in. The rest are listed
 /// as they are called, to be written in the text.
 private struct SignalGraphFunctionsMenu: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
     let titled: Bool
 
     var body: some View {
@@ -1505,7 +1518,7 @@ extension SignalGraphEditorModel {
 /// button its room and gives words in a view of one's own none. The words
 /// are a click away, and are what a pointer resting on it is told.
 private struct SignalGraphStatusButton: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
     @State private var showingDetail = false
 
     var body: some View {
@@ -1580,7 +1593,7 @@ private struct SignalGraphStatusSymbol: View {
 
 /// The text, and under it what is wrong with it.
 struct SignalGraphTextPane: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1593,7 +1606,7 @@ struct SignalGraphTextPane: View {
 /// What is wrong with the text, as it reads here, and what the running
 /// graph has had to say, which may know more: it has the sensors.
 private struct SignalGraphProblemList: View {
-    @ObservedObject var model: SignalGraphEditorModel
+    let model: SignalGraphEditorModel
 
     var body: some View {
         let problems = model.outline.problems

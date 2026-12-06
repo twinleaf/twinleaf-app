@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import Combine
 import Foundation
 
 #if os(macOS)
@@ -86,9 +85,10 @@ private func logDeviceDiscovery(_ message: String) {
 ///
 /// They change several times a second. Kept here instead of in
 /// `BridgeClient`, a new set redraws the numbers that show them and nothing
-/// else; published from the bridge, it would redraw every view watching it.
+/// else.
 @MainActor
-final class StreamValueStore: ObservableObject {
+@Observable
+final class StreamValueStore {
     private var values: [ColumnKey: Double] = [:]
 
     func value(for key: ColumnKey) -> Double? {
@@ -99,7 +99,6 @@ final class StreamValueStore: ObservableObject {
     @discardableResult
     func replace(with newValues: [ColumnKey: Double]) -> Bool {
         guard newValues != values else { return false }
-        objectWillChange.send()
         values = newValues
         return true
     }
@@ -109,9 +108,10 @@ final class StreamValueStore: ObservableObject {
 /// once a second while logging, and only the status readouts and the size
 /// warning show them, so they too are kept out of `BridgeClient`.
 @MainActor
-final class LogProgressStore: ObservableObject {
-    @Published private(set) var bytes: UInt64 = 0
-    @Published private(set) var elapsedSeconds: Double?
+@Observable
+final class LogProgressStore {
+    private(set) var bytes: UInt64 = 0
+    private(set) var elapsedSeconds: Double?
 
     func setBytes(_ bytes: UInt64) {
         if bytes != self.bytes { self.bytes = bytes }
@@ -126,10 +126,11 @@ final class LogProgressStore: ObservableObject {
 /// them. They arrive twice a second and only the health popover reads them,
 /// so they are kept out of `BridgeClient` for the same reason as the values.
 @MainActor
-final class DeviceHealthStore: ObservableObject {
-    @Published private(set) var streams: [StreamHealthInfo] = []
+@Observable
+final class DeviceHealthStore {
+    private(set) var streams: [StreamHealthInfo] = []
     /// Rolling averages of the incoming TIO packet traffic across every device.
-    @Published private(set) var incomingLinkStats: IncomingLinkStats?
+    private(set) var incomingLinkStats: IncomingLinkStats?
 
     func update(streams: [StreamHealthInfo], incomingLinkStats: IncomingLinkStats?) {
         if streams != self.streams { self.streams = streams }
@@ -137,8 +138,16 @@ final class DeviceHealthStore: ObservableObject {
     }
 }
 
+/// The frames the graphs draw, one holder per graph.
+///
+/// Frames arrive about thirty times a second for each graph. A graph's
+/// canvas reads its own holder, so a new frame redraws that graph and no
+/// other. What the window lays the graphs out by — a graph's mode and the
+/// names of its traces — is kept apart in `layouts` and set only when it
+/// changes, so the window is not redrawn for frames.
 @MainActor
-final class PlotFrameStore: ObservableObject {
+@Observable
+final class PlotFrameStore {
     struct FrameState {
         var series: [PlotSeries] = []
         var mode: PlotMode = .timeseries
@@ -146,86 +155,115 @@ final class PlotFrameStore: ObservableObject {
         var revision: UInt64 = 0
     }
 
-    private var paneFrames: [Int: FrameState] = [:]
+    /// One graph's latest frame, observed apart from the other graphs'.
+    @MainActor
+    @Observable
+    final class PaneFrame {
+        fileprivate(set) var state: FrameState
+
+        fileprivate init(_ state: FrameState) {
+            self.state = state
+        }
+    }
+
+    /// What of a graph's frame its surroundings are laid out by.
+    struct PaneLayout: Equatable {
+        var mode: PlotMode
+        var seriesLabels: [String]
+    }
+
+    /// Changes only as graphs come and go; a frame is set on its holder.
+    private var paneFrames: [Int: PaneFrame] = [:]
+    private var layouts: [Int: PaneLayout] = [:]
     private(set) var latestViewportEnd: Double?
 
-    /// Returns whether the frame changes what the window lays the graph out
-    /// by: its mode or how many traces it has.
-    @discardableResult
     func apply(
         paneID: Int,
         mode: PlotMode,
         viewportEnd: Double?,
         series: [PlotSeries],
         revision: UInt64
-    ) -> Bool {
-        let previous = paneFrames[paneID]
-        objectWillChange.send()
-        latestViewportEnd = viewportEnd
-        paneFrames[paneID] = FrameState(
+    ) {
+        if latestViewportEnd != viewportEnd { latestViewportEnd = viewportEnd }
+        let state = FrameState(
             series: series,
             mode: mode,
             viewportEnd: viewportEnd,
             revision: revision
         )
-        return previous?.mode != mode || previous?.series.count != series.count
+        if let frame = paneFrames[paneID] {
+            frame.state = state
+        } else {
+            paneFrames[paneID] = PaneFrame(state)
+        }
+        let layout = PaneLayout(mode: mode, seriesLabels: series.map(\.label))
+        if layouts[paneID] != layout { layouts[paneID] = layout }
     }
 
     func removePane(id: Int) {
         guard paneFrames[id] != nil else { return }
-        objectWillChange.send()
         paneFrames[id] = nil
+        layouts[id] = nil
     }
 
     func clear() {
         guard !paneFrames.isEmpty else { return }
-        objectWillChange.send()
         paneFrames.removeAll()
+        layouts.removeAll()
     }
 
     func resetViewportEnd() {
         guard latestViewportEnd != nil else { return }
-        objectWillChange.send()
         latestViewportEnd = nil
     }
 
     func setViewportEnd(_ viewportEnd: Double?) {
         guard latestViewportEnd != viewportEnd else { return }
-        objectWillChange.send()
         latestViewportEnd = viewportEnd
     }
 
     func series(for pane: PlotPaneSelection, maxCount: Int) -> [PlotSeries] {
-        Array((paneFrames[pane.id]?.series ?? []).prefix(maxCount))
+        Array((paneFrames[pane.id]?.state.series ?? []).prefix(maxCount))
     }
 
     func mode(for pane: PlotPaneSelection) -> PlotMode {
-        paneFrames[pane.id]?.mode ?? pane.viewConfig.mode
+        paneFrames[pane.id]?.state.mode ?? pane.viewConfig.mode
     }
 
     func viewportEnd(for pane: PlotPaneSelection) -> Double? {
-        paneFrames[pane.id]?.viewportEnd ?? latestViewportEnd
+        paneFrames[pane.id]?.state.viewportEnd ?? latestViewportEnd
     }
 
     func viewportEnd(forPaneID paneID: Int) -> Double? {
-        paneFrames[paneID]?.viewportEnd ?? latestViewportEnd
+        paneFrames[paneID]?.state.viewportEnd ?? latestViewportEnd
     }
 
     func revision(for pane: PlotPaneSelection) -> UInt64 {
-        paneFrames[pane.id]?.revision ?? 0
+        paneFrames[pane.id]?.state.revision ?? 0
+    }
+
+    // What the window reads. None of these follows a graph's frames.
+
+    func layoutMode(for pane: PlotPaneSelection) -> PlotMode {
+        layouts[pane.id]?.mode ?? pane.viewConfig.mode
+    }
+
+    func seriesLabels(for pane: PlotPaneSelection, maxCount: Int) -> [String] {
+        Array((layouts[pane.id]?.seriesLabels ?? []).prefix(maxCount))
     }
 }
 
 @MainActor
-final class BridgeClient: ObservableObject {
+@Observable
+final class BridgeClient {
     static let maxPlotPaneCount = 5
     static let maxPlotLineCount = PlotTracePalette.colorCount
 
-    @Published var availableDevices: [AvailableDevice] = []
-    @Published private(set) var rememberedDeviceURLs: [String] = []
-    @Published var devices: [DeviceInfo] = [] {
+    var availableDevices: [AvailableDevice] = []
+    private(set) var rememberedDeviceURLs: [String] = []
+    var devices: [DeviceInfo] = [] {
         didSet {
-            // `devices` republishes with every live readout; only connecting
+            // `devices` is set again with every live readout; only connecting
             // and disconnecting matter here.
             if devices.isEmpty != oldValue.isEmpty {
                 refreshLoggingLiveness()
@@ -236,68 +274,68 @@ final class BridgeClient: ObservableObject {
     /// are actually arriving also depends on being connected.
     private var isLoggingRequested = false
     /// True when at least two connected sensors share a device type. Tracked
-    /// apart from `devices`, which republishes with every live readout, so
+    /// apart from `devices`, which is set again with every live readout, so
     /// this changes only when the set of sensors does.
-    @Published private(set) var hasUnifiableSensors = false
-    @Published private(set) var activeColumns: Set<ColumnKey> = []
+    private(set) var hasUnifiableSensors = false
+    private(set) var activeColumns: Set<ColumnKey> = []
     /// Channels computed from a source column rather than received from a
     /// device, keyed by their derived `ColumnKey`. A channel lives here until
     /// the user removes it — not until it leaves the last pane — so that
     /// un-plotting and re-plotting one does not discard its accumulated
     /// history.
-    @Published private(set) var derivedChannels: [ColumnKey: DerivedChannelSpec] = [:]
-    @Published private(set) var plotPanes: [PlotPaneSelection] = [
+    private(set) var derivedChannels: [ColumnKey: DerivedChannelSpec] = [:]
+    private(set) var plotPanes: [PlotPaneSelection] = [
         PlotPaneSelection(id: 0, columns: [])
     ]
     let plotFrames = PlotFrameStore()
-    @Published var viewConfig = ViewConfig()
-    @Published var isPlotPaused = false
-    @Published var status = "Idle"
-    @Published var statusState = "idle"
-    @Published var errors: [String] = []
+    var viewConfig = ViewConfig()
+    var isPlotPaused = false
+    var status = "Idle"
+    var statusState = "idle"
+    var errors: [String] = []
     /// Devices with a newer published firmware available (from the lazy check).
-    @Published private(set) var availableUpgrades: [FirmwareUpgrade] = []
+    private(set) var availableUpgrades: [FirmwareUpgrade] = []
     /// Live progress of an in-flight firmware flash, or nil when none is running.
-    @Published private(set) var upgradeProgress: FirmwareUpgradeProgress?
+    private(set) var upgradeProgress: FirmwareUpgradeProgress?
     /// Per-stream timing/rate diagnostics (mirrors `tio health`), refreshed
     /// continuously while connected.
     let health = DeviceHealthStore()
-    /// Whether there are any stream diagnostics to show. Published because
+    /// Whether there are any stream diagnostics to show. Kept here because
     /// the toolbar offers the health popover only when there are.
-    @Published private(set) var hasStreamHealth = false
+    private(set) var hasStreamHealth = false
     /// The sidebar's live column values, refreshed several times a second.
     let streamValues = StreamValueStore()
-    @Published private(set) var logMessages: [LogMessage] = []
-    /// Fires while live data is arriving, at most twice a second. Not
-    /// published state: a window acts on it without being redrawn for it.
-    let logActivity = PassthroughSubject<Void, Never>()
-    @Published private(set) var isInspectionMode = false
-    @Published private(set) var playbackStart: Double = 0
-    @Published private(set) var playbackEnd: Double = 0
-    @Published var playbackPosition: Double = 0
+    private(set) var logMessages: [LogMessage] = []
+    /// Called while live data is arriving, at most twice a second. Not
+    /// observed state: a window acts on it without being redrawn for it.
+    @ObservationIgnored var onLogActivity: (() -> Void)?
+    private(set) var isInspectionMode = false
+    private(set) var playbackStart: Double = 0
+    private(set) var playbackEnd: Double = 0
+    var playbackPosition: Double = 0
     /// The log's size and the time it covers, refreshed about once a second.
     let logProgress = LogProgressStore()
-    @Published private(set) var logStartSeconds: Double?
-    @Published private(set) var logTimeReferenceStartSeconds: Double?
-    @Published private(set) var livePlotStartSeconds: Double?
+    private(set) var logStartSeconds: Double?
+    private(set) var logTimeReferenceStartSeconds: Double?
+    private(set) var livePlotStartSeconds: Double?
     private var logPackets: UInt64 = 0
-    private var logSerializeErrors: UInt64 = 0
-    @Published private(set) var rpcCacheNeedsReload = false
-    @Published private(set) var rpcValueChangeToken: UInt64 = 0
-    @Published private(set) var rpcReplyChangeToken: UInt64 = 0
-    @Published private(set) var deviceDiscoverySummary = ""
-    @Published private(set) var connectionProgress = ConnectionProgress()
+    @ObservationIgnored private var logSerializeErrors: UInt64 = 0
+    private(set) var rpcCacheNeedsReload = false
+    private(set) var rpcValueChangeToken: UInt64 = 0
+    private(set) var rpcReplyChangeToken: UInt64 = 0
+    private(set) var deviceDiscoverySummary = ""
+    private(set) var connectionProgress = ConnectionProgress()
     /// The signal graph this document's sessions run, if any.
-    @Published private(set) var signalGraph: SignalGraph?
+    private(set) var signalGraph: SignalGraph?
     /// The signal graph text last written in the editor, running or not.
     /// The editor begins from it when no graph is running, so that a text
     /// outlives the editor's window and a graph that was removed. Not
-    /// published: only the editor reads it, and only as it opens.
-    var signalGraphDraft: String?
+    /// observed: only the editor reads it, and only as it opens.
+    @ObservationIgnored var signalGraphDraft: String?
     /// When the connection that is to start the signal graph began.
     private var signalGraphConnectedAt: Date?
     /// Something to tell the user about the signal graph, once.
-    @Published private(set) var signalGraphNotice: String?
+    private(set) var signalGraphNotice: String?
     /// The device and log file of the session in progress, kept so that it
     /// can be started over with a signal graph or without one.
     private var sessionDevice: AvailableDevice?
@@ -309,7 +347,7 @@ final class BridgeClient: ObservableObject {
     private var discoveredDevices: [AvailableDevice] = []
     #if os(iOS)
     private var mdnsDevices: [AvailableDevice] = []
-    private lazy var bonjourBrowser: BonjourDeviceBrowser = {
+    @ObservationIgnored private lazy var bonjourBrowser: BonjourDeviceBrowser = {
         let browser = BonjourDeviceBrowser()
         browser.onChange = { [weak self] devices in
             guard let self else { return }
@@ -319,53 +357,53 @@ final class BridgeClient: ObservableObject {
         return browser
     }()
     #endif
-    private var pendingPlotSnapshots: [Int: PlotSnapshot] = [:]
+    @ObservationIgnored private var pendingPlotSnapshots: [Int: PlotSnapshot] = [:]
     /// Frames waiting out the redraw limit `PlotRefreshGovernor` sets.
-    private var heldPlotSnapshots: [Int: PlotSnapshot] = [:]
-    private var lastLivePlotApplyAt: [Int: TimeInterval] = [:]
-    private var heldPlotFlushTask: Task<Void, Never>?
-    private var lastLogRevisionMark = Date.distantPast
-    private var nextPlotPaneID = 1
-    private var nextPlotRevision: UInt64 = 1
-    private var latestWriteRequestIDByRPCID: [String: String] = [:]
-    private var writeRPCIDByRequestID: [String: String] = [:]
+    @ObservationIgnored private var heldPlotSnapshots: [Int: PlotSnapshot] = [:]
+    @ObservationIgnored private var lastLivePlotApplyAt: [Int: TimeInterval] = [:]
+    @ObservationIgnored private var heldPlotFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var lastLogRevisionMark = Date.distantPast
+    @ObservationIgnored private var nextPlotPaneID = 1
+    @ObservationIgnored private var nextPlotRevision: UInt64 = 1
+    @ObservationIgnored private var latestWriteRequestIDByRPCID: [String: String] = [:]
+    @ObservationIgnored private var writeRPCIDByRequestID: [String: String] = [:]
     /// Requests handed to the runtime whose `rpcResult` has not come back.
     private var pendingRPCRequestIDs: Set<String> = []
-    private var lastRPCReadbackAtByRPCID: [String: Date] = [:]
-    private var pendingRPCReadbackWorkItems: [String: DispatchWorkItem] = [:]
-    private var pendingRPCReadbackGenerations: [String: UInt64] = [:]
-    private var nextRPCReadbackGeneration: UInt64 = 1
-    private var pendingRPCPreviewValues: [String: RPCValueUpdate] = [:]
-    private var isRPCPreviewFlushScheduled = false
-    private var streamDisplayValues: [ColumnKey: StreamDisplayValue] = [:]
-    private var lastStreamDisplayPublishAt = Date.distantPast
-    private var pendingStreamDisplayFlush: DispatchWorkItem?
-    private var nextConnectionAttemptID: UInt64 = 1
+    @ObservationIgnored private var lastRPCReadbackAtByRPCID: [String: Date] = [:]
+    @ObservationIgnored private var pendingRPCReadbackWorkItems: [String: DispatchWorkItem] = [:]
+    @ObservationIgnored private var pendingRPCReadbackGenerations: [String: UInt64] = [:]
+    @ObservationIgnored private var nextRPCReadbackGeneration: UInt64 = 1
+    @ObservationIgnored private var pendingRPCPreviewValues: [String: RPCValueUpdate] = [:]
+    @ObservationIgnored private var isRPCPreviewFlushScheduled = false
+    @ObservationIgnored private var streamDisplayValues: [ColumnKey: StreamDisplayValue] = [:]
+    @ObservationIgnored private var lastStreamDisplayPublishAt = Date.distantPast
+    @ObservationIgnored private var pendingStreamDisplayFlush: DispatchWorkItem?
+    @ObservationIgnored private var nextConnectionAttemptID: UInt64 = 1
     private var connectionRPCReadbackRequestIDs: Set<String> = []
     private var reloadRPCRequestIDs: Set<String> = []
     /// Sessions other Macs share on the local network, as picker rows, and
     /// the Labcast peer behind each row's URL.
     private var sharedSessionDevices: [AvailableDevice] = []
-    private var sharedSessionPeers: [String: LabcastPeer] = [:]
-    private var sharedSessionBrowseTask: Task<Void, Never>?
+    @ObservationIgnored private var sharedSessionPeers: [String: LabcastPeer] = [:]
+    @ObservationIgnored private var sharedSessionBrowseTask: Task<Void, Never>?
     /// The shared session this window is viewing, if its source is one.
     private var remoteSource: RemoteSessionSource?
-    private var remoteSessionTask: Task<Void, Never>?
+    @ObservationIgnored private var remoteSessionTask: Task<Void, Never>?
     #if os(macOS)
     /// Shares this window's live device session while sharing is switched on.
-    private var sessionPublisher: SharedSessionPublisher?
+    @ObservationIgnored private var sessionPublisher: SharedSessionPublisher?
     private var isDeviceSession = false
-    private var lastPublishedSessionInfo: SharedSessionInfo?
-    private var sharingSettingsObserver: AnyCancellable?
+    @ObservationIgnored private var lastPublishedSessionInfo: SharedSessionInfo?
+    @ObservationIgnored private var sharingSettingsTask: Task<Void, Never>?
     #endif
     /// Raw RPC calls awaiting their `rawRpcResult`, keyed by request id.
-    private var pendingRawRpcContinuations: [String: CheckedContinuation<Data, Error>] = [:]
+    @ObservationIgnored private var pendingRawRpcContinuations: [String: CheckedContinuation<Data, Error>] = [:]
     /// Writes whose issuing control wants the device's answer (the settings
     /// fields' success/failure flash), keyed by request id.
-    private var rpcWriteOutcomeHandlers: [String: (RPCWriteOutcome) -> Void] = [:]
+    @ObservationIgnored private var rpcWriteOutcomeHandlers: [String: (RPCWriteOutcome) -> Void] = [:]
     /// The RPC terminal's transcript, history, and target. Owned here rather
     /// than by the pane so they survive the pane being hidden and shown.
-    lazy var terminal = RpcTerminal(bridge: self)
+    @ObservationIgnored lazy var terminal = RpcTerminal(bridge: self)
     private let decoder = JSONDecoder()
     private static let rememberedURLsDefaultsKey = "rememberedDeviceURLs"
     private static let rpcReadbackInterval: TimeInterval = 2
@@ -377,8 +415,9 @@ final class BridgeClient: ObservableObject {
 
     /// Stable identifier used by the iPad popout-window registry so that a
     /// separate `WindowGroup` scene can find its parent document's bridge.
-    /// `nonisolated` so `deinit` (which may run off the main actor) can read it.
     nonisolated let sessionID = UUID()
+    /// Whether `activate()` has run.
+    @ObservationIgnored private var isActivated = false
 
     init() {
         let defaultWindowSeconds = Self.loadDefaultWindowSeconds()
@@ -387,25 +426,42 @@ final class BridgeClient: ObservableObject {
         rememberedDeviceURLs = Self.loadRememberedDeviceURLs()
         refreshAvailableDevices()
         logDeviceDiscovery("BridgeClient initialized rememberedURLs=\(rememberedDeviceURLs.count) available=\(availableDevices.count) sessionID=\(sessionID)")
+    }
+
+    /// Makes the bridge known outside itself: to the pop-out registry and
+    /// to the Sharing settings. Not done in `init`, which must stay free of
+    /// side effects: a window holds its bridge in `@State`, whose initial
+    /// value is made again each time the window's view is, and all but the
+    /// first are thrown away.
+    private func activate() {
+        guard !isActivated else { return }
+        isActivated = true
         BridgeSessionRegistry.shared.register(self)
         #if os(macOS)
         // Sharing follows its switch in Settings while a session is live.
-        sharingSettingsObserver = NotificationCenter.default
-            .publisher(for: UserDefaults.didChangeNotification)
-            .sink { [weak self] _ in
-                Task { @MainActor in self?.updatePublishing() }
+        sharingSettingsTask = Task { [weak self] in
+            let changes = NotificationCenter.default
+                .notifications(named: UserDefaults.didChangeNotification)
+                .map { _ in }
+            for await _ in changes {
+                self?.updatePublishing()
             }
+        }
         #endif
     }
 
-    deinit {
+    // Isolated, so that it ends on the main actor whichever thread lets go
+    // of the bridge last.
+    isolated deinit {
         sharedSessionBrowseTask?.cancel()
         remoteSessionTask?.cancel()
         #if os(macOS)
+        sharingSettingsTask?.cancel()
         sessionPublisher?.stop()
         #endif
+        guard isActivated else { return }
         BridgeSessionRegistry.shared.unregister(sessionID: sessionID)
-        LoggingSessionMonitor.sessionClosed(sessionID)
+        LoggingSessionMonitor.shared.setLogging(false, sessionID: sessionID, deviceName: "")
     }
 
     /// Tells the app-wide monitor whether this window is recording, so the
@@ -430,6 +486,7 @@ final class BridgeClient: ObservableObject {
     }
 
     func startIfNeeded() {
+        activate()
         guard runtime == nil else {
             logDeviceDiscovery("startIfNeeded reused existing runtime")
             return
@@ -1128,12 +1185,27 @@ final class BridgeClient: ObservableObject {
         return normalizedKeys.allSatisfy { pane.columns.contains($0) }
     }
 
+    /// A graph's traces as last drawn. Read where a view draws them or as
+    /// something is done with them; a view that reads this is redrawn with
+    /// every frame.
     func plotSeries(for pane: PlotPaneSelection) -> [PlotSeries] {
         plotFrames.series(for: pane, maxCount: Self.maxPlotLineCount)
     }
 
+    /// The names of a graph's traces, for laying out around it and naming
+    /// it. Unlike `plotSeries` it changes only when the traces do.
+    func plotSeriesLabels(for pane: PlotPaneSelection) -> [String] {
+        plotFrames.seriesLabels(for: pane, maxCount: Self.maxPlotLineCount)
+    }
+
+    func plotSeriesCount(for pane: PlotPaneSelection) -> Int {
+        plotSeriesLabels(for: pane).count
+    }
+
+    /// A graph's mode, for laying out around it. It changes only when the
+    /// mode does, not with every frame.
     func plotMode(for pane: PlotPaneSelection) -> PlotMode {
-        plotFrames.mode(for: pane)
+        plotFrames.layoutMode(for: pane)
     }
 
     func displayedWindowSeconds(for pane: PlotPaneSelection) -> Double {
@@ -2531,7 +2603,10 @@ final class BridgeClient: ObservableObject {
 
     private func applyPlotSnapshot(_ snapshot: PlotSnapshot) {
         let profileStart = BridgeEventProfiler.start()
-        let changesLayout = plotFrames.apply(
+        // The window lays a graph out by its mode and traces, which the
+        // store keeps apart from the frames: a frame alone does not redraw
+        // the window.
+        plotFrames.apply(
             paneID: snapshot.paneID,
             mode: snapshot.mode,
             viewportEnd: snapshot.viewportEnd,
@@ -2539,11 +2614,6 @@ final class BridgeClient: ObservableObject {
             revision: nextPlotRevision
         )
         nextPlotRevision &+= 1
-        if changesLayout {
-            // The window reads a graph's mode and trace count from its frame
-            // to lay it out, and frames themselves do not redraw the window.
-            objectWillChange.send()
-        }
         BridgeEventProfiler.record(
             "plot.apply",
             start: profileStart,
@@ -2719,7 +2789,7 @@ final class BridgeClient: ObservableObject {
         let now = Date()
         guard force || now.timeIntervalSince(lastLogRevisionMark) >= 0.5 else { return }
         lastLogRevisionMark = now
-        logActivity.send()
+        onLogActivity?()
     }
 
     private func updateLogFileSize(at url: URL?) {

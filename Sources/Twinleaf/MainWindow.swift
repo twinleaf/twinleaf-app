@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import Combine
 import Foundation
 import SwiftUI
 import TipKit
@@ -13,7 +12,7 @@ import UIKit
 #endif
 
 private struct PlotCanvasFrameHost: View {
-    @ObservedObject var frames: PlotFrameStore
+    let frames: PlotFrameStore
     let pane: PlotPaneSelection
     let independentVerticalAxisMode: VerticalAxisMode
     let showsIndependentAxisLabels: Bool
@@ -91,57 +90,151 @@ private struct PlotCanvasFrameHost: View {
 
 /// A document's window.
 ///
-/// The window's content does not hold the document. While data is logged the
-/// document is marked as changed twice a second so that it gets saved, and
-/// each mark changes the document's value. Anything holding the binding is
-/// redrawn for it, which here is this thin view and not the content.
+/// The document is there before its log is: nothing of it is shown until a
+/// file has been read, or it is settled that there is none to read. The
+/// content is then made for that log and stays with it. Should the document
+/// be given another log, as when it is reverted, the content is made anew.
 struct DocumentWindow: View {
-    @Binding var document: TioLogDocument
-    let fileURL: URL?
+    let document: TioLogDocument
 
     @State private var log = DocumentLogHandle()
 
     var body: some View {
-        // The handle always acts on the document as it is now.
-        let _ = log.follow($document)
-        DocumentWindowContent(
-            log: log,
-            temporaryLogURL: document.temporaryLogURL,
-            opensForInspection: document.shouldOpenForInspection,
-            fileURL: fileURL
-        )
-        .equatable()
+        ZStack {
+            if let documentLog = document.log {
+                // The handle always acts on the log as it is now.
+                let _ = log.follow(documentLog)
+                DocumentWindowContent(
+                    log: log,
+                    temporaryLogURL: documentLog.temporaryURL,
+                    opensForInspection: documentLog.shouldOpenForInspection,
+                    fileURL: document.fileURL
+                )
+                .equatable()
+                .id(documentLog.temporaryURL)
+            } else {
+                ProgressView()
+                    .twinleafDocumentMinimumFrame()
+            }
+        }
+        .background {
+            PlatformDocumentAnchor(log: log)
+        }
+        .task {
+            document.startNewLogIfThereIsNoFile()
+        }
     }
 }
 
 /// What a window's content does to its document, without holding it.
 @MainActor
 final class DocumentLogHandle {
-    private var document: Binding<TioLogDocument>?
+    private var log: TioLog?
+    /// A view in the document's window, from which the system's document
+    /// object is found.
+    fileprivate weak var anchor: PlatformDocumentAnchor.Anchor?
 
-    func follow(_ document: Binding<TioLogDocument>) {
-        self.document = document
+    func follow(_ log: TioLog) {
+        self.log = log
     }
 
     /// Whether nothing has been recorded yet, so the log can be discarded
     /// without losing data.
     var temporaryLogIsEmpty: Bool {
-        document?.wrappedValue.temporaryLogIsEmpty ?? true
+        (log?.logByteCount ?? 0) == 0
     }
 
     func ensureTemporaryLogFile() {
-        document?.wrappedValue.ensureTemporaryLogFile()
+        log?.ensureLogFile()
     }
 
     func removeTemporaryLogFile() {
-        document?.wrappedValue.removeTemporaryLogFile()
+        log?.removeLogFile()
     }
 
     /// Marks the document as changed, so that it is saved with the new data.
+    ///
+    /// Recording changes nothing the document object holds, only the log on
+    /// disk, and there is nothing to undo, so the system's document is told
+    /// directly.
     func markUpdated() {
-        document?.wrappedValue.markLogUpdated()
+        #if os(macOS)
+        anchor?.platformDocument?.updateChangeCount(.changeDone)
+        #else
+        // Each change puts a `UIDocument`'s autosave off again, and these
+        // come twice a second: one that already has changes to save is
+        // left to save them.
+        if let document = anchor?.platformDocument, !document.hasUnsavedChanges {
+            document.updateChangeCount(.done)
+        }
+        #endif
+    }
+
+    /// Marks the document as unchanged: an untouched one is not to ask to
+    /// be saved.
+    func clearUpdated() {
+        #if os(macOS)
+        anchor?.platformDocument?.updateChangeCount(.changeCleared)
+        #endif
     }
 }
+
+/// Puts a view in the document's window through which `DocumentLogHandle`
+/// reaches the system's document object.
+private struct PlatformDocumentAnchor {
+    let log: DocumentLogHandle
+}
+
+#if os(macOS)
+extension PlatformDocumentAnchor: NSViewRepresentable {
+    final class Anchor: NSView {
+        var platformDocument: NSDocument? {
+            guard let window else { return nil }
+            return (window.windowController?.document as? NSDocument)
+                ?? NSDocumentController.shared.documents.first { candidate in
+                    candidate.windowControllers.contains { $0.window === window }
+                }
+        }
+    }
+
+    func makeNSView(context: Context) -> Anchor {
+        let anchor = Anchor(frame: .zero)
+        log.anchor = anchor
+        return anchor
+    }
+
+    func updateNSView(_ anchor: Anchor, context: Context) {
+        log.anchor = anchor
+    }
+}
+#else
+extension PlatformDocumentAnchor: UIViewRepresentable {
+    final class Anchor: UIView {
+        /// The document of the nearest document view controller above.
+        var platformDocument: UIDocument? {
+            var responder: UIResponder? = self
+            while let current = responder {
+                if let controller = current as? UIDocumentViewController, let document = controller.document {
+                    return document
+                }
+                responder = current.next
+            }
+            return nil
+        }
+    }
+
+    func makeUIView(context: Context) -> Anchor {
+        let anchor = Anchor(frame: .zero)
+        anchor.isUserInteractionEnabled = false
+        log.anchor = anchor
+        return anchor
+    }
+
+    func updateUIView(_ anchor: Anchor, context: Context) {
+        log.anchor = anchor
+    }
+}
+#endif
 
 struct DocumentWindowContent: View, @MainActor Equatable {
     let log: DocumentLogHandle
@@ -160,7 +253,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
             && lhs.fileURL == rhs.fileURL
     }
 
-    @StateObject private var bridge = BridgeClient()
+    @State private var bridge = BridgeClient()
     @AppStorage("smokeThresholdMegabytes") private var smokeThresholdMegabytes = 1024.0
     @State private var showingDevicePicker = true
     @State private var showingPlotSettings = false
@@ -192,7 +285,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
     @State private var verticalAxisModes: [Int: VerticalAxisMode] = [:]
     @State private var independentAxisLabelVisibility: [Int: Bool] = [:]
     @State private var rpcSliders: [RPCSliderConfiguration] = []
-    @ObservedObject private var plotRefreshGovernor = PlotRefreshGovernor.shared
+    private let plotRefreshGovernor = PlotRefreshGovernor.shared
     /// The graph border a column drag is hovering, where a drop opens a new graph.
     @State private var newGraphDropTarget: NewGraphDropTarget?
     /// The graphs, captures and sliders in the order they stack in the plot
@@ -209,9 +302,8 @@ struct DocumentWindowContent: View, @MainActor Equatable {
     /// permanent on a drop and go away if the drag leaves.
     @State private var pendingDropPanels: [StackPanelID] = []
     @State private var settingsHoverGeneration = 0
-    @StateObject private var captureStore = CapturePaneStore()
+    @State private var captureStore = CapturePaneStore()
     @State private var isDataLoggingEnabled = true
-    @State private var clearDocumentEditedRequest = 0
     @State private var windowObjectID: ObjectIdentifier?
     @State private var plotAreaSize: CGSize = .zero
     @State private var isApplyingBoardViewLayout = false
@@ -343,7 +435,6 @@ struct DocumentWindowContent: View, @MainActor Equatable {
                         colorScheme: effectiveWindowColorScheme,
                         windowObjectID: $windowObjectID
                     )
-                    DocumentEditedStateResetter(clearRequest: clearDocumentEditedRequest)
                 }
             }
             .overlay {
@@ -372,8 +463,9 @@ struct DocumentWindowContent: View, @MainActor Equatable {
         documentChrome
             .fileExporter(
                 isPresented: $showingExportPanel,
+                // No content type is named, so the panel offers every format
+                // the document says it can be written as.
                 document: ExportDestinationDocument(),
-                contentTypes: ExportFormat.allCases.map(\.contentType),
                 defaultFilename: exportDefaultFilename
             ) { result in
                 handleExportDestination(result)
@@ -407,6 +499,12 @@ struct DocumentWindowContent: View, @MainActor Equatable {
             .task {
                 guard !didStartDocument else { return }
                 didStartDocument = true
+                // Twice a second while live data arrives, so that the
+                // document is saved with it.
+                bridge.onLogActivity = {
+                    guard isDataLoggingEnabled else { return }
+                    log.markUpdated()
+                }
                 bridge.startIfNeeded()
                 if opensForInspection {
                     isDataLoggingEnabled = false
@@ -417,17 +515,13 @@ struct DocumentWindowContent: View, @MainActor Equatable {
                         log.ensureTemporaryLogFile()
                     } else {
                         log.removeTemporaryLogFile()
-                        clearDocumentEditedRequest &+= 1
+                        log.clearUpdated()
                     }
                 }
             }
             .sheet(isPresented: $showingPlotSettings) {
                 PlotSettingsWindow(bridge: bridge)
                     .twinleafSettingsPresentation()
-            }
-            .onReceive(bridge.logActivity) {
-                guard isDataLoggingEnabled else { return }
-                log.markUpdated()
             }
             .onAppear {
                 migrateLegacyRightSidebarModeIfNeeded()
@@ -1687,8 +1781,8 @@ struct DocumentWindowContent: View, @MainActor Equatable {
                     }
                     .opacity(pendingDropPanels.contains(id) ? 0.7 : 1)
                     .environment(\.panelReorderHandle, reorderHandle(for: id, in: panels))
-                    .onGeometryChange(for: CGRect.self) { proxy in
-                        proxy.frame(in: .named(Self.panelStackCoordinateSpaceName))
+                    .onGeometryChange(for: CGRect.self) { [name = Self.panelStackCoordinateSpaceName] proxy in
+                        proxy.frame(in: .named(name))
                     } action: { frame in
                         // The slot is what matters; a dragged panel's frame
                         // is wherever the pointer has it.
@@ -2084,7 +2178,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
         PlotCanvas.rightAxisInset(
             size: size,
             verticalAxisMode: canvasVerticalAxisMode(for: pane),
-            seriesCount: bridge.plotSeries(for: pane).count,
+            seriesCount: bridge.plotSeriesCount(for: pane),
             rightAxisReservationCount: rightAxisReservationCount,
             showsIndependentAxisLabels: canvasShowsIndependentAxisLabels(for: pane)
         ) + 6
@@ -2093,7 +2187,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
     private func sharedRightAxisReservationCount(for panes: [PlotPaneSelection]) -> Int {
         panes
             .map { pane in
-                let seriesCount = bridge.plotSeries(for: pane).count
+                let seriesCount = bridge.plotSeriesCount(for: pane)
                 let usesIndependentAxes = canvasVerticalAxisMode(for: pane) == .independent
                 let showsAxisLabels = canvasShowsIndependentAxisLabels(for: pane)
                 return usesIndependentAxes && showsAxisLabels && seriesCount > 1 ? seriesCount : 0
@@ -2345,8 +2439,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
     }
 
     private func popoutTitle(for pane: PlotPaneSelection) -> String {
-        let labels = bridge.plotSeries(for: pane)
-            .map(\.label)
+        let labels = bridge.plotSeriesLabels(for: pane)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard let firstLabel = labels.first else {
@@ -2455,7 +2548,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
             // dirty and leaving a 0-byte .tio behind.
             if log.temporaryLogIsEmpty {
                 log.removeTemporaryLogFile()
-                clearDocumentEditedRequest &+= 1
+                log.clearUpdated()
             }
         }
     }
@@ -3032,7 +3125,7 @@ private final class PlotPopoutWindowController: NSWindowController, NSWindowDele
 #endif
 
 private struct PlotPopoutWindowView: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     let paneID: Int
     @Binding var verticalAxisModes: [Int: VerticalAxisMode]
     @Binding var independentAxisLabelVisibility: [Int: Bool]
@@ -3065,9 +3158,12 @@ private struct PlotPopoutWindowView: View {
     }
 
     private func plotPane(_ pane: PlotPaneSelection, in geometry: GeometryProxy) -> some View {
-        let series = bridge.plotSeries(for: pane)
         let mode = bridge.plotMode(for: pane)
-        let rightAxisReservationCount = rightAxisReservationCount(for: series, pane: pane, mode: mode)
+        let rightAxisReservationCount = rightAxisReservationCount(
+            forSeriesCount: bridge.plotSeriesCount(for: pane),
+            pane: pane,
+            mode: mode
+        )
 
         return ZStack(alignment: .top) {
             PlotCanvasFrameHost(
@@ -3134,13 +3230,13 @@ private struct PlotPopoutWindowView: View {
     }
 
     private func rightAxisReservationCount(
-        for series: [PlotSeries],
+        forSeriesCount seriesCount: Int,
         pane: PlotPaneSelection,
         mode: PlotMode
     ) -> Int {
         let usesIndependentAxes = canvasVerticalAxisMode(for: pane, mode: mode) == .independent
         let showsAxisLabels = canvasShowsIndependentAxisLabels(for: pane, mode: mode)
-        return usesIndependentAxes && showsAxisLabels && series.count > 1 ? series.count : 0
+        return usesIndependentAxes && showsAxisLabels && seriesCount > 1 ? seriesCount : 0
     }
 
     private func plotControlTrailingInset(
@@ -3151,7 +3247,7 @@ private struct PlotPopoutWindowView: View {
         PlotCanvas.rightAxisInset(
             size: size,
             verticalAxisMode: canvasVerticalAxisMode(for: pane, mode: bridge.plotMode(for: pane)),
-            seriesCount: bridge.plotSeries(for: pane).count,
+            seriesCount: bridge.plotSeriesCount(for: pane),
             rightAxisReservationCount: rightAxisReservationCount,
             showsIndependentAxisLabels: canvasShowsIndependentAxisLabels(for: pane, mode: bridge.plotMode(for: pane))
         ) + 6
@@ -3308,8 +3404,7 @@ struct IPadPlotPopoutScene: View {
         guard let pane = bridge.plotPanes.first(where: { $0.id == descriptor.paneID }) else {
             return "Plot"
         }
-        let labels = bridge.plotSeries(for: pane)
-            .map(\.label)
+        let labels = bridge.plotSeriesLabels(for: pane)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard let first = labels.first else { return pane.title }
@@ -3320,8 +3415,8 @@ struct IPadPlotPopoutScene: View {
 
 #if os(macOS)
 private struct CapturePopoutWindowView: View {
-    @ObservedObject var bridge: BridgeClient
-    @ObservedObject var store: CapturePaneStore
+    let bridge: BridgeClient
+    let store: CapturePaneStore
     let rpcID: String
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(ViewPreferenceKeys.theme) private var themeRaw = ThemePreference.system.rawValue
@@ -3357,7 +3452,7 @@ private struct CapturePopoutWindowView: View {
 }
 
 private struct SliderPopoutWindowView: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     @State private var slider: RPCSliderConfiguration
     @FocusState private var focusedField: RpcFocusField?
     @Environment(\.colorScheme) private var colorScheme
@@ -3399,16 +3494,20 @@ private struct SliderPopoutWindowView: View {
 }
 #endif
 
-private struct ExportDestinationDocument: FileDocument {
-    static var readableContentTypes: [UTType] { ExportFormat.allCases.map(\.contentType) }
+/// Stands in for an export in the save panel, which is asked only where the
+/// export goes and in which format. It writes an empty file there; the Rust
+/// core then writes the export over it.
+private final class ExportDestinationDocument: WritableDocument, Sendable {
     static var writableContentTypes: [UTType] { ExportFormat.allCases.map(\.contentType) }
 
-    init() {}
+    func writer(configuration: sending WriteConfiguration) -> sending FileWrapperDocumentWriter<Data> {
+        FileWrapperDocumentWriter(configuration) { data, _ in
+            FileWrapper(regularFileWithContents: data)
+        }
+    }
 
-    init(configuration: ReadConfiguration) throws {}
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: Data())
+    func snapshot(contentType: UTType) async throws -> sending Data {
+        Data()
     }
 }
 
@@ -3663,18 +3762,6 @@ private struct WindowFrameAutosaver: View {
     }
 }
 
-private struct DocumentEditedStateResetter: View {
-    let clearRequest: Int
-
-    var body: some View {
-#if os(macOS)
-        DocumentEditedStateResetterBridge(clearRequest: clearRequest)
-#else
-        Color.clear
-#endif
-    }
-}
-
 #if os(macOS)
 private struct WindowFrameAutosaverBridge: NSViewRepresentable {
     let autosaveName: String
@@ -3722,42 +3809,6 @@ private struct WindowFrameAutosaverBridge: NSViewRepresentable {
     final class Coordinator {
         var restoredWindowIDs: Set<ObjectIdentifier> = []
         var reportedWindowID: ObjectIdentifier?
-    }
-}
-
-private struct DocumentEditedStateResetterBridge: NSViewRepresentable {
-    let clearRequest: Int
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        NSView(frame: .zero)
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        guard clearRequest != 0,
-              clearRequest != context.coordinator.lastClearRequest else {
-            return
-        }
-        context.coordinator.lastClearRequest = clearRequest
-        DispatchQueue.main.async {
-            clearEditedState(from: view)
-        }
-    }
-
-    private func clearEditedState(from view: NSView) {
-        guard let window = view.window else { return }
-        let document = (window.windowController?.document as? NSDocument)
-            ?? NSDocumentController.shared.documents.first { candidate in
-                candidate.windowControllers.contains { $0.window === window }
-            }
-        document?.updateChangeCount(.changeCleared)
-    }
-
-    final class Coordinator {
-        var lastClearRequest = 0
     }
 }
 #endif
@@ -4418,10 +4469,11 @@ private struct CapturePaneState: Identifiable, Equatable {
 /// runs here rather than in a view's task: nothing a view does — another
 /// capture opening, the pane moving to its own window — can interrupt it.
 @MainActor
-private final class CapturePaneStore: ObservableObject {
-    @Published private(set) var panes: [CapturePaneState] = []
-    private var autoTasks: [String: Task<Void, Never>] = [:]
-    private var lastRequestIDs: [String: String] = [:]
+@Observable
+private final class CapturePaneStore {
+    private(set) var panes: [CapturePaneState] = []
+    @ObservationIgnored private var autoTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastRequestIDs: [String: String] = [:]
 
     func pane(for rpcID: String) -> CapturePaneState? {
         panes.first { $0.id == rpcID }
@@ -4506,8 +4558,8 @@ private final class CapturePaneStore: ObservableObject {
 }
 
 private struct CaptureResultPane: View {
-    @ObservedObject var bridge: BridgeClient
-    @ObservedObject var store: CapturePaneStore
+    let bridge: BridgeClient
+    let store: CapturePaneStore
     let rpcID: String
     let alwaysShowsRail: Bool
     let onPopOut: (() -> Void)?
@@ -5020,7 +5072,7 @@ private struct CapturePlotView: View {
     @AppStorage(ViewPreferenceKeys.traceColorPaletteLight) private var traceColorPaletteLightRaw = PlotTracePalette.defaultLightRawValue
     @AppStorage(ViewPreferenceKeys.traceColorPaletteDark) private var traceColorPaletteDarkRaw = PlotTracePalette.defaultDarkRawValue
     @State private var cursorLocation: CGPoint?
-    @ObservedObject private var cursorModifiers = PlotCursorModifiers.shared
+    private let cursorModifiers = PlotCursorModifiers.shared
 
     var body: some View {
         GeometryReader { geometry in
@@ -5814,7 +5866,7 @@ func twinleafInterfaceVisibilityBinding(distractionFree: Binding<Bool>, storage:
 }
 
 private struct PlotSettingsWindow: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.self) private var environment
@@ -6732,7 +6784,7 @@ private struct DevicePickerGlassButtonStyle: ButtonStyle {
 #endif
 
 private struct DevicePicker: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     let fileURL: URL?
     let temporaryLogURL: URL
     @Binding var loggingEnabled: Bool
@@ -7104,7 +7156,7 @@ private enum ConnectionProgressRowState {
 /// route, shown from the toolbar info button.
 private struct DeviceHealthPopover: View {
     let bridge: BridgeClient
-    @ObservedObject var health: DeviceHealthStore
+    let health: DeviceHealthStore
 
     /// All streams sorted by route then stream id (route appears per row, so no
     /// grouping headers are needed — keeps it compact for iPhone).
@@ -7270,7 +7322,7 @@ private struct DeviceHealthPopover: View {
 }
 
 private struct FirmwareUpgradePopover: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -7841,7 +7893,7 @@ private struct DeviceRouteTree: View {
 }
 
 private struct StreamSidebar: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     let rpcFocusRequest: Int
     let activeSliderIDs: Set<String>
     let onToggleSlider: (RpcInfo) -> Void
@@ -8442,7 +8494,7 @@ private struct StreamPlotRowState: Equatable {
 /// pane already prints each trace's floor in the legend, so "plot that over
 /// time" belongs next to the number itself.
 private struct PlotLegendMenu: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     let series: PlotSeries
     let paneID: Int
     private var noiseFloorDefaults = NoiseFloorDefaults()
@@ -8884,7 +8936,7 @@ private struct StreamColumnRow: View, @MainActor Equatable {
 private struct DerivedColumnRow: View {
     let spec: DerivedChannelSpec
     let showDetails: Bool
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     let plotState: StreamPlotRowState
     let onOpenPlotWindow: (([ColumnKey]) -> Void)?
 
@@ -9032,7 +9084,7 @@ private struct DerivedColumnRow: View {
 /// Only this text watches the values. A new one, several times a second,
 /// redraws it and leaves its row, the list and the window alone.
 private struct StreamValueText: View {
-    @ObservedObject var values: StreamValueStore
+    let values: StreamValueStore
     let key: ColumnKey
     let units: String
     /// Shown until a live value arrives.
@@ -9741,7 +9793,7 @@ private struct RPCSliderConfiguration: Identifiable, Hashable {
 
 /// One setting's slider as a panel in the plot area's stack.
 private struct RPCSliderPanel: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     @Binding var slider: RPCSliderConfiguration
     let onRemove: () -> Void
     let onOpenWindow: (() -> Void)?
@@ -9792,7 +9844,7 @@ private struct RPCSliderPanel: View {
 }
 
 private struct RPCSliderControlRow: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     @Binding var slider: RPCSliderConfiguration
     let onRemove: (() -> Void)?
     let onOpenWindow: (() -> Void)?
@@ -10737,7 +10789,7 @@ private struct SliderTrackMetrics {
 }
 
 private struct LogMessageHeader: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
 
     var body: some View {
         HStack(spacing: 8) {
@@ -10793,7 +10845,7 @@ private struct LogMessageRow: View {
 }
 
 private struct LogSidebar: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -10825,7 +10877,7 @@ private struct LogSidebar: View {
 }
 
 private struct SettingsSidebarSections: View {
-    @ObservedObject var bridge: BridgeClient
+    let bridge: BridgeClient
     let searchText: String
     let activeSliderIDs: Set<String>
     let onToggleSlider: (RpcInfo) -> Void
@@ -12343,7 +12395,7 @@ private enum RPCNumericStepper {
 
 /// Smoke rising from the window once the log passes the warning size.
 private struct LogSizeWarningOverlay: View {
-    @ObservedObject var progress: LogProgressStore
+    let progress: LogProgressStore
     let thresholdBytes: UInt64
 
     var body: some View {
@@ -12356,7 +12408,7 @@ private struct LogSizeWarningOverlay: View {
 
 /// The status bar's log size, orange once it passes the warning size.
 private struct LogSizeLabel: View {
-    @ObservedObject var progress: LogProgressStore
+    let progress: LogProgressStore
     let thresholdBytes: UInt64
 
     var body: some View {
@@ -12369,7 +12421,7 @@ private struct LogSizeLabel: View {
 
 /// The status bar's count of the time the logged data covers.
 private struct LogElapsedLabel: View {
-    @ObservedObject var progress: LogProgressStore
+    let progress: LogProgressStore
 
     var body: some View {
         if let elapsedSeconds = progress.elapsedSeconds {

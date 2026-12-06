@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import Combine
 import SwiftUI
 
 #if os(macOS)
@@ -207,9 +206,10 @@ enum RpcTerminalCodec {
 // MARK: - Model
 
 @MainActor
-final class RpcTerminal: ObservableObject {
-    @Published private(set) var lines: [RpcTerminalLine] = []
-    @Published var input = "" {
+@Observable
+final class RpcTerminal {
+    private(set) var lines: [RpcTerminalLine] = []
+    var input = "" {
         didSet {
             if input != completionLast {
                 completionHint = nil
@@ -217,14 +217,14 @@ final class RpcTerminal: ObservableObject {
         }
     }
     /// The route of the sensor commands go to, as `DeviceInfo.route`.
-    @Published var selectedRoute = "/"
-    @Published private(set) var isBusy = false
+    var selectedRoute = "/"
+    private(set) var isBusy = false
     /// "2 of 5" while Tab cycles through several matches.
-    @Published private(set) var completionHint: String?
+    private(set) var completionHint: String?
     /// Bumped whenever the input field should take keyboard focus.
-    @Published private(set) var focusRequest = 0
+    private(set) var focusRequest = 0
 
-    private weak var bridge: BridgeClient?
+    @ObservationIgnored private weak var bridge: BridgeClient?
     private var history: [String] = []
     private var historyIndex = 0
     private var nextLineID = 0
@@ -238,7 +238,7 @@ final class RpcTerminal: ObservableObject {
     private var completionCount = 0
     private var completionIndex = 0
     private var completionLast = ""
-    private var completionTask: Task<Void, Never>?
+    @ObservationIgnored private var completionTask: Task<Void, Never>?
 
     private static let maximumLineCount = 2000
 
@@ -462,8 +462,8 @@ final class RpcTerminal: ObservableObject {
 /// A command line: the prompt is the last line of the scrolling transcript,
 /// each command's reply lands under it, and the next prompt follows.
 struct RpcTerminalPane: View {
-    @ObservedObject var bridge: BridgeClient
-    @ObservedObject var terminal: RpcTerminal
+    let bridge: BridgeClient
+    @Bindable var terminal: RpcTerminal
     #if os(iOS) || os(visionOS)
     @FocusState private var isInputFocused: Bool
     #endif
@@ -597,7 +597,13 @@ struct RpcTerminalPane: View {
     @ViewBuilder
     private var inputField: some View {
         #if os(macOS)
-        RpcTerminalInputField(terminal: terminal)
+        // The input and the focus request are read here so that the field
+        // is updated when either changes.
+        RpcTerminalInputField(
+            terminal: terminal,
+            input: terminal.input,
+            focusRequest: terminal.focusRequest
+        )
         #else
         TextField("name [value]", text: $terminal.input)
             .textFieldStyle(.plain)
@@ -657,7 +663,12 @@ struct RpcTerminalPane: View {
 /// instead of moving focus, and ↑/↓ recall history instead of moving the
 /// caret; the field editor's commands are intercepted through the delegate.
 private struct RpcTerminalInputField: NSViewRepresentable {
-    @ObservedObject var terminal: RpcTerminal
+    let terminal: RpcTerminal
+    /// What the field was last made or updated for. The update itself reads
+    /// the terminal, which may have moved on since: typing gets ahead of
+    /// the updates it causes.
+    let input: String
+    let focusRequest: Int
 
     func makeCoordinator() -> Coordinator {
         Coordinator(terminal: terminal)
