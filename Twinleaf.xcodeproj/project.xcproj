@@ -47,6 +47,24 @@
                 "TwinleafTests/compile-sources",
               ],
             }, {
+              "path": "Sources/Twinleaf/HapticFeedback.swift",
+              "target-membership": [
+                "Twinleaf/compile-sources",
+                "TwinleafTests/compile-sources",
+              ],
+            }, {
+              "path": "Sources/Twinleaf/DragHaptics.swift",
+              "target-membership": [
+                "Twinleaf/compile-sources",
+                "TwinleafTests/compile-sources",
+              ],
+            }, {
+              "path": "Sources/Twinleaf/SliderDetents.swift",
+              "target-membership": [
+                "Twinleaf/compile-sources",
+                "TwinleafTests/compile-sources",
+              ],
+            }, {
               "kind": "group",
               "name": "Labcast",
               "children": [
@@ -103,6 +121,8 @@
           "name": "TwinleafTests",
           "children": [
             { "path": "Tests/TwinleafTests/LabcastLoopbackTests.swift", "target-membership": [ "TwinleafTests/compile-sources" ] },
+            { "path": "Tests/TwinleafTests/DragHapticsTests.swift", "target-membership": [ "TwinleafTests/compile-sources" ] },
+            { "path": "Tests/TwinleafTests/SliderDetentsTests.swift", "target-membership": [ "TwinleafTests/compile-sources" ] },
           ],
         },
       ],

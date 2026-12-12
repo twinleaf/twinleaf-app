@@ -329,6 +329,8 @@ struct DocumentWindowContent: View, @MainActor Equatable {
     @State private var panelFrames: [StackPanelID: CGRect] = [:]
     /// The panel being dragged by its grip to a new place in the stack.
     @State private var panelDrag: PanelDragState?
+    /// Ticks under the finger as that panel takes each new place.
+    @State private var panelHaptics = DragHaptics()
     /// The stack's place in the window, to tell when a drag has left it.
     @State private var panelStackGlobalFrame: CGRect = .zero
     /// Panels a setting drag has put in the stack as a preview. They become
@@ -1711,9 +1713,11 @@ struct DocumentWindowContent: View, @MainActor Equatable {
     }
 
     /// Follows a grip drag: the panel rides with the pointer, and each time
-    /// it passes the middle of a neighbour the two trade places.
-    private func dragPanel(_ id: StackPanelID, translation: CGFloat) {
-        if panelDrag?.id != id {
+    /// it passes the middle of a neighbour the two trade places, with a tick
+    /// for the new place. `pointer` is where the drag is in the window.
+    private func dragPanel(_ id: StackPanelID, translation: CGFloat, pointer: CGPoint) {
+        let isBeginning = panelDrag?.id != id
+        if isBeginning {
             guard let frame = panelFrames[id] else { return }
             panelDrag = PanelDragState(
                 id: id,
@@ -1728,9 +1732,17 @@ struct DocumentWindowContent: View, @MainActor Equatable {
 
         let panels = visiblePanels
         guard let index = panels.firstIndex(of: id) else { return }
+        if isBeginning {
+            panelHaptics.dragBegan(on: .place(index))
+        }
         let height = panelFrames[id]?.height ?? 0
         let minY = drag.startMinY + drag.translation
         let maxY = minY + height
+        // The pointer within the stack, which is where a tick plays.
+        let location = CGPoint(
+            x: pointer.x - panelStackGlobalFrame.minX,
+            y: pointer.y - panelStackGlobalFrame.minY
+        )
 
         if index + 1 < panels.count,
            let nextHeight = panelFrames[panels[index + 1]]?.height,
@@ -1739,6 +1751,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
             withAnimation(Self.panelMoveAnimation) {
                 movePanel(id, adjacentTo: panels[index + 1], after: true)
             }
+            panelHaptics.dragged(to: .place(index + 1), at: location)
         } else if index > 0,
                   let previousHeight = panelFrames[panels[index - 1]]?.height,
                   minY < drag.slotMinY - previousHeight / 2 {
@@ -1746,6 +1759,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
             withAnimation(Self.panelMoveAnimation) {
                 movePanel(id, adjacentTo: panels[index - 1], after: false)
             }
+            panelHaptics.dragged(to: .place(index - 1), at: location)
         }
     }
 
@@ -1764,7 +1778,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
             canMoveDown: index < panels.count - 1,
             moveUp: { stepPanel(id, by: -1) },
             moveDown: { stepPanel(id, by: 1) },
-            dragChanged: { dragPanel(id, translation: $0) },
+            dragChanged: { dragPanel(id, translation: $0, pointer: $1) },
             dragEnded: endPanelDrag,
             containsDrag: { panelStackGlobalFrame.contains($0) }
         )
@@ -1831,6 +1845,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+            .hapticSurface(for: panelHaptics)
             .coordinateSpace(name: Self.panelStackCoordinateSpaceName)
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
@@ -4241,8 +4256,9 @@ struct PanelReorderHandle {
     var canMoveDown = false
     var moveUp: () -> Void
     var moveDown: () -> Void
-    /// The grip has been dragged this far down from where it started.
-    var dragChanged: (CGFloat) -> Void
+    /// The grip has been dragged this far down from where it started, to
+    /// this point in the window.
+    var dragChanged: (CGFloat, CGPoint) -> Void
     var dragEnded: () -> Void
     /// Whether a point in the window is still over the stack. A drag of a
     /// panel's body that leaves it stops rearranging and carries the panel
@@ -4271,7 +4287,7 @@ private struct PanelReorderGrip: ViewModifier {
                         isDragging = true
                     }
                     .onChanged { value in
-                        handle.dragChanged(value.translation.height)
+                        handle.dragChanged(value.translation.height, value.location)
                     }
             })
             // Fires when the drag is cancelled as well as when it ends.
@@ -10451,6 +10467,9 @@ private struct RPCValueSlider: View {
 
     @State private var isDragging = false
     @State private var tickCache = SliderTickCache()
+    /// Ticks as a drag drops the thumb into a tick mark's detent, and taps
+    /// firmer as it drops into zero's or meets either end of the range.
+    @State private var haptics = DragHaptics()
 
     var body: some View {
         GeometryReader { geometry in
@@ -10500,18 +10519,38 @@ private struct RPCValueSlider: View {
                     .position(x: metrics.x(for: value, in: range), y: metrics.trackY)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .hapticSurface(for: haptics)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 1, coordinateSpace: .local)
                     .onChanged { drag in
+                        let detents = detents(metrics: metrics, ticks: ticks)
                         if !isDragging {
                             isDragging = true
                             onEditingChanged(true)
+                            haptics.dragBegan(on: DragLanding.sliderStop(
+                                at: value, in: range, onTick: detents.isOnTick(value)
+                            ))
                         }
-                        value = snappedValue(at: drag.location.x, metrics: metrics)
+                        // Option lets the thumb go: no detents, and no ticks
+                        // for the marks it passes.
+                        let isFree = SliderDetentBypass.isHeld
+                        value = snappedValue(at: drag.location.x, metrics: metrics, detents: isFree ? nil : detents)
+                        // Read back rather than taken from the pointer: the
+                        // binding has the last word on where the thumb is.
+                        haptics.dragged(
+                            to: DragLanding.sliderStop(
+                                at: value, in: range, onTick: !isFree && detents.isOnTick(value)
+                            ),
+                            at: drag.location
+                        )
                     }
                     .onEnded { drag in
-                        value = snappedValue(at: drag.location.x, metrics: metrics)
+                        value = snappedValue(
+                            at: drag.location.x,
+                            metrics: metrics,
+                            detents: SliderDetentBypass.isHeld ? nil : detents(metrics: metrics, ticks: ticks)
+                        )
                         isDragging = false
                         onEditingChanged(false)
                     }
@@ -10522,16 +10561,25 @@ private struct RPCValueSlider: View {
         .accessibilityValue(labels.text(value))
     }
 
-    private func snappedValue(at x: CGFloat, metrics: SliderTrackMetrics) -> Double {
+    /// Where a pointer at `x` puts the thumb: into a detent when one of
+    /// `detents` reaches it (nil: Option is held, and none does), then onto
+    /// the nearest step where the setting has steps.
+    private func snappedValue(at x: CGFloat, metrics: SliderTrackMetrics, detents: SliderDetents?) -> Double {
         let fraction = metrics.fraction(for: x)
         let rawValue = range.lowerBound + (range.upperBound - range.lowerBound) * fraction
+        let heldValue = detents?.landing(for: rawValue).value ?? rawValue
         let steppedValue: Double
         if let step, step > 0 {
-            steppedValue = (rawValue / step).rounded() * step
+            steppedValue = (heldValue / step).rounded() * step
         } else {
-            steppedValue = rawValue
+            steppedValue = heldValue
         }
         return clamp(steppedValue, to: range)
+    }
+
+    /// The track's detents: zero, and the tick marks drawn along it.
+    private func detents(metrics: SliderTrackMetrics, ticks: [SliderTickMark]) -> SliderDetents {
+        SliderDetents(range: range, trackWidth: metrics.trackWidth, ticks: ticks.map(\.value))
     }
 
     private func sliderTicks(trackWidth: CGFloat) -> [SliderTickMark] {

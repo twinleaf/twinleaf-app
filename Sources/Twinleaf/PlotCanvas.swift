@@ -829,7 +829,7 @@ struct PlotCanvas: View {
             .onChanged { value in
                 guard brokenOutDragStart != value.startLocation else { return }
                 if let reorderHandle, reorderHandle.containsDrag(value.location) {
-                    reorderHandle.dragChanged(value.translation.height)
+                    reorderHandle.dragChanged(value.translation.height, value.location)
                 } else {
                     brokenOutDragStart = value.startLocation
                     reorderHandle?.dragEnded()
