@@ -344,6 +344,8 @@ final class BridgeClient {
     private var rpcReplyRevisions: [String: UInt64] = [:]
 
     private var runtime: (any BridgeRuntime)?
+    /// Bridges that hold a runtime. The app's proxy stops with the last runtime.
+    private static var liveRuntimeCount = 0
     private var discoveredDevices: [AvailableDevice] = []
     #if os(iOS)
     private var mdnsDevices: [AvailableDevice] = []
@@ -459,6 +461,9 @@ final class BridgeClient {
         sharingSettingsTask?.cancel()
         sessionPublisher?.stop()
         #endif
+        if runtime != nil {
+            Self.liveRuntimeCount -= 1
+        }
         guard isActivated else { return }
         BridgeSessionRegistry.shared.unregister(sessionID: sessionID)
         LoggingSessionMonitor.shared.setLogging(false, sessionID: sessionID, deviceName: "")
@@ -497,6 +502,7 @@ final class BridgeClient {
 #if os(macOS) || TWINLEAF_STATIC_RUST
         do {
             runtime = try RustRuntime(owner: self)
+            Self.liveRuntimeCount += 1
             logDeviceDiscovery("Rust runtime created")
         } catch {
             logDeviceDiscovery("Rust runtime failed: \(error.localizedDescription)")
@@ -506,6 +512,7 @@ final class BridgeClient {
         }
 #else
         runtime = UnavailableBridgeRuntime()
+        Self.liveRuntimeCount += 1
         let message = "Twinleaf runtime is not available on iPad yet"
         appendError(message)
         status = message
@@ -518,7 +525,11 @@ final class BridgeClient {
     /// changes, so the picker needs no polling. Starting again restarts the
     /// browse with a clean slate (and applies a new includeAll).
     func setDiscovery(active: Bool, includeAllSerial: Bool? = nil) {
-        startIfNeeded()
+        // Stopping needs no runtime, and must not start one for a window
+        // that has shut down.
+        if active {
+            startIfNeeded()
+        }
         #if os(iOS)
         // Browse the local network natively on iOS (the Rust core's raw-socket
         // mDNS is macOS-only), on the same lifetime as the Rust discovery.
@@ -721,6 +732,23 @@ final class BridgeClient {
         availableUpgrades = []
         upgradeProgress = nil
         setStreamHealth([], incomingLinkStats: nil)
+    }
+
+    /// Ends the session and lets go of the runtime, for a window that is
+    /// closing. The last runtime to go stops the app's proxy. Not left to
+    /// `deinit`, which anything still holding the bridge would put off.
+    func shutdown() {
+        setDiscovery(active: false)
+        disconnect()
+        guard runtime != nil else { return }
+        runtime = nil
+        Self.liveRuntimeCount -= 1
+    }
+
+    /// Whether letting go of this bridge's runtime stops the app's proxy:
+    /// no other bridge holds one.
+    var holdsLastRuntime: Bool {
+        runtime != nil && Self.liveRuntimeCount == 1
     }
 
     /// Re-run the lazy firmware-availability check for the active session.

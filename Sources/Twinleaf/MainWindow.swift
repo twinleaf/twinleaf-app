@@ -450,7 +450,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
                 closeAllAuxiliaryPopouts()
 #endif
                 captureStore.closeAll()
-                bridge.disconnect()
+                bridge.shutdown()
 #if os(iOS) || os(visionOS)
                 deleteUntouchedDocumentFileIfNeeded()
 #endif
@@ -571,6 +571,7 @@ struct DocumentWindowContent: View, @MainActor Equatable {
             }
             #if os(macOS)
             .background(TabFocusMonitor(chain: focusChain, focus: $focusedField))
+            .background(ProxyCloseConfirmationAnchor(bridge: bridge))
             #endif
     }
 

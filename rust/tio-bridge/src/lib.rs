@@ -41,16 +41,58 @@ mod direct {
         }
     }
 
-    /// Stops the app's proxy, if this process hosts one, and waits until it has
-    /// released its devices.
+    /// Stops the app's proxy, if this process hosts one and no runtime is
+    /// left, and waits until it has released its devices.
     fn stop_app_proxy() {
         let mut hosted = APP_PROXY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A window opened since the last runtime went keeps the proxy.
+        if LIVE_RUNTIMES.load(Ordering::SeqCst) > 0 {
+            return;
+        }
         // Dropping a proxy stops it and waits for it, so no device is still held
         // when the caller goes on. The lock is held throughout, so a runtime that
         // hosts a proxy meanwhile waits for this stop to finish.
         drop(hosted.take());
+    }
+
+    /// The clients of the app's proxy that are not this process, as the JSON
+    /// of a list of `{"name": "tio", "pid": 1234, "peer": "127.0.0.1:50000",
+    /// "target": "default"}`, where a field the client did not give is null.
+    /// Null if this process hosts no proxy. A proxy that is starting or
+    /// stopping has none. Free the result with `twinleaf_string_free`.
+    #[no_mangle]
+    pub extern "C" fn twinleaf_app_proxy_outside_clients() -> *mut c_char {
+        // Not waited for: hosting and stopping hold the lock for a while, and
+        // the caller is the main thread.
+        let hosted = match APP_PROXY.try_lock() {
+            Ok(hosted) => hosted,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return CString::new("[]").map_or(std::ptr::null_mut(), CString::into_raw)
+            }
+        };
+        let Some(proxy) = hosted.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let outside: Vec<Value> = proxy
+            .clients()
+            .into_iter()
+            .filter(|client| !client.own_process)
+            .map(|client| {
+                json!({
+                    "name": client.name,
+                    "pid": client.pid,
+                    "peer": client.peer.to_string(),
+                    "target": client.target,
+                })
+            })
+            .collect();
+        serde_json::to_string(&outside)
+            .ok()
+            .and_then(|json| CString::new(json).ok())
+            .map_or(std::ptr::null_mut(), CString::into_raw)
     }
 
     #[repr(C)]
@@ -78,6 +120,8 @@ mod direct {
 
         let (command_tx, command_rx) = flume::unbounded::<ClientCommand>();
         let runtime_emitter = emitter.clone();
+        // Counted before its thread hosts, so a stop under way keeps the proxy.
+        LIVE_RUNTIMES.fetch_add(1, Ordering::SeqCst);
         // The runtime thread hosts the app's proxy before it takes its first
         // command, so `create` returns at once: hosting waits for the proxy to
         // accept clients, which the caller, often the main thread, must not do.
@@ -90,11 +134,13 @@ mod direct {
             Ok(thread) => thread,
             Err(err) => {
                 emitter.error(format!("Failed to start Twinleaf runtime thread: {err}"));
+                if LIVE_RUNTIMES.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    stop_app_proxy();
+                }
                 return std::ptr::null_mut();
             }
         };
 
-        LIVE_RUNTIMES.fetch_add(1, Ordering::SeqCst);
         Box::into_raw(Box::new(TwinleafRuntime {
             command_tx,
             thread: Some(thread),
@@ -803,9 +849,17 @@ mod direct {
 
 #[cfg(test)]
 mod app_proxy_tests {
-    use super::direct::{twinleaf_runtime_create, twinleaf_runtime_destroy};
+    use super::direct::{
+        twinleaf_app_proxy_outside_clients, twinleaf_runtime_create, twinleaf_runtime_destroy,
+        twinleaf_string_free,
+    };
+    use std::ffi::CStr;
     use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// The app's proxy is one for the process, so its tests take turns.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     extern "C" fn ignore(_kind: u32, _data: *const u8, _len: usize, _context: usize) {}
 
@@ -814,8 +868,30 @@ mod app_proxy_tests {
         TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
     }
 
+    fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        condition()
+    }
+
+    /// The outside clients' JSON, or `None` with no proxy hosted here.
+    fn outside_clients() -> Option<Vec<serde_json::Value>> {
+        unsafe {
+            let json = twinleaf_app_proxy_outside_clients();
+            if json.is_null() {
+                return None;
+            }
+            let clients = serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
+            twinleaf_string_free(json);
+            Some(clients)
+        }
+    }
+
     #[test]
     fn the_app_proxy_runs_while_a_runtime_lives_and_stops_with_the_last() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if answers() {
             eprintln!("skipped: another proxy already serves 127.0.0.1:7855");
             return;
@@ -837,6 +913,38 @@ mod app_proxy_tests {
             assert!(answers(), "a live runtime keeps the proxy running");
             twinleaf_runtime_destroy(second);
             assert!(!answers(), "the proxy stops with the last runtime");
+        }
+    }
+
+    #[test]
+    fn outside_clients_are_the_proxy_clients_of_other_processes() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if answers() {
+            eprintln!("skipped: another proxy already serves 127.0.0.1:7855");
+            return;
+        }
+        assert_eq!(outside_clients(), None, "no proxy is hosted yet");
+        unsafe {
+            let runtime = twinleaf_runtime_create(Some(ignore), 0);
+            assert!(!runtime.is_null());
+            assert!(wait_until(answers), "the app should host its proxy");
+            // The probes `answers` made leave the table as they close.
+            assert!(wait_until(|| outside_clients() == Some(vec![])));
+
+            // A client that never says hello, as a 1.x tool, is outside.
+            let stranger = TcpStream::connect("127.0.0.1:7855").unwrap();
+            assert!(wait_until(|| outside_clients().is_some_and(|c| c.len() == 1)));
+            let client = &outside_clients().unwrap()[0];
+            assert!(client["pid"].is_null(), "{client}");
+            assert_eq!(
+                client["peer"].as_str().unwrap(),
+                stranger.local_addr().unwrap().to_string()
+            );
+            drop(stranger);
+            assert!(wait_until(|| outside_clients() == Some(vec![])));
+
+            twinleaf_runtime_destroy(runtime);
+            assert_eq!(outside_clients(), None, "the proxy stopped with the runtime");
         }
     }
 }

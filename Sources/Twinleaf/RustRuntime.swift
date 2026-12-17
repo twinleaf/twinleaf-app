@@ -76,6 +76,7 @@ private typealias RuntimeCallRpcValueFn = @convention(c) (
 
 private typealias SpecOutlineFn = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 private typealias StringFreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+private typealias AppProxyOutsideClientsFn = @convention(c) () -> UnsafeMutablePointer<CChar>?
 
 private struct RuntimeRpcArgument {
     var tag: UInt8
@@ -190,7 +191,21 @@ private func twinleaf_spec_outline(
 
 @_silgen_name("twinleaf_string_free")
 private func twinleaf_string_free(_ text: UnsafeMutablePointer<CChar>?)
+
+@_silgen_name("twinleaf_app_proxy_outside_clients")
+private func twinleaf_app_proxy_outside_clients() -> UnsafeMutablePointer<CChar>?
 #endif
+
+/// A program other than this app connected to the proxy the app hosts.
+struct AppProxyClient: Decodable, Equatable, Sendable {
+    /// The name it gave the proxy. A 1.x tool gives none.
+    var name: String?
+    var pid: Int?
+    /// Where it connects from, such as `127.0.0.1:50000`.
+    var peer: String
+    /// The device URL it opened, or `default`.
+    var target: String?
+}
 
 /// Event kind of a shared session's publish frame; see `LabcastSession.swift`.
 private let rustPublishEventKind: UInt32 = 3
@@ -531,6 +546,32 @@ final class RustRuntime {
         return (outline, free)
 #endif
     }()
+
+    private static let appProxyClientFunctions: (clients: AppProxyOutsideClientsFn, free: StringFreeFn)? = {
+#if TWINLEAF_STATIC_RUST
+        return (twinleaf_app_proxy_outside_clients, twinleaf_string_free)
+#else
+        guard case .success(let address) = RustDylib.address,
+              let library = UnsafeMutableRawPointer(bitPattern: address),
+              let clients: AppProxyOutsideClientsFn = try? load(library, "twinleaf_app_proxy_outside_clients"),
+              let free: StringFreeFn = try? load(library, "twinleaf_string_free") else {
+            return nil
+        }
+        return (clients, free)
+#endif
+    }()
+
+    /// The programs other than this app connected to the proxy it hosts.
+    /// Empty when it hosts none, as when another proxy already served the
+    /// machine.
+    static func appProxyOutsideClients() -> [AppProxyClient] {
+        guard let functions = appProxyClientFunctions, let pointer = functions.clients() else {
+            return []
+        }
+        defer { functions.free(pointer) }
+        let json = Data(bytes: pointer, count: strlen(pointer))
+        return (try? JSONDecoder().decode([AppProxyClient].self, from: json)) ?? []
+    }
 
     /// What an editor needs to know about a signal graph's text, as the JSON
     /// of `twinleaf_dsp::lang::outline::Outline`: how to colour it, what is wrong

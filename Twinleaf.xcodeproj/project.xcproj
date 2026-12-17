@@ -32,6 +32,7 @@
             { "path": "Sources/Twinleaf/TwinleafCommands.swift", "target-membership": [ "Twinleaf/compile-sources" ] },
             { "path": "Sources/Twinleaf/TwinleafSceneActions.swift", "target-membership": [ "Twinleaf/compile-sources" ] },
             { "path": "Sources/Twinleaf/BridgeSessionRegistry.swift", "target-membership": [ "Twinleaf/compile-sources" ] },
+            { "path": "Sources/Twinleaf/ProxyCloseConfirmation.swift", "target-membership": [ "Twinleaf/compile-sources" ] },
             { "path": "Sources/Twinleaf/LoggingSession.swift", "target-membership": [ "Twinleaf/compile-sources" ] },
             { "path": "Sources/Twinleaf/SignalGraphEditor.swift", "target-membership": [ "Twinleaf/compile-sources" ] },
             { "path": "Sources/Twinleaf/SignalGraphTextView.swift", "target-membership": [ "Twinleaf/compile-sources" ] },

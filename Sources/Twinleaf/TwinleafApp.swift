@@ -79,6 +79,13 @@ final class TwinleafAppDelegate: NSObject, NSApplicationDelegate {
         scheduleUntitledDocumentFallback()
     }
 
+    /// Quitting stops the app's proxy whatever windows are open, and a quit
+    /// closes no window through its close button, which would ask.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let alert = ProxyCloseConfirmation.alert(for: .app) else { return .terminateNow }
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
         true
     }

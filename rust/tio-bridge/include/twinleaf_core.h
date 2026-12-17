@@ -109,6 +109,13 @@ void twinleaf_runtime_call_rpc_value(
    Free the result with twinleaf_string_free. Null if text is null or not
    UTF-8. */
 char *twinleaf_spec_outline(const char *text, const char *streams);
+
+/* The clients of the proxy this process hosts that are not this process, as
+   the JSON of a list of {"name": "tio", "pid": 1234, "peer":
+   "127.0.0.1:50000", "target": "default"}, where a field the client did not
+   give is null. Null if this process hosts no proxy. Free the result with
+   twinleaf_string_free. */
+char *twinleaf_app_proxy_outside_clients(void);
 void twinleaf_string_free(char *text);
 
 #ifdef __cplusplus
