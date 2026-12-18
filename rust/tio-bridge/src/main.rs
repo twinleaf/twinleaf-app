@@ -2188,6 +2188,12 @@ impl StreamingFpcs {
     }
 
     fn process_point(&mut self, point: Point) {
+        // A NaN seed would never be replaced, since every comparison with it
+        // is false, and the decimated trace would stay blank for good. The
+        // app skips non-finite points anyway, so dropping them here matches.
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return;
+        }
         if self.window_max_point.is_none() {
             self.retain_point(point);
             self.window_max_point = Some(point);
@@ -9646,6 +9652,28 @@ mod tests {
             "rebuild kept stale pre-unselect points: oldest_raw={oldest_raw}, ring={:?}",
             ring.iter().map(|point| point.x).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn streaming_fpcs_recovers_from_leading_nan() {
+        let mut fpcs = StreamingFpcs::new(10, 1000);
+        for index in 0..5 {
+            fpcs.process_point(Point {
+                x: index as f64 * 0.01,
+                y: f64::NAN,
+            });
+        }
+        for index in 5..200 {
+            fpcs.process_point(Point {
+                x: index as f64 * 0.01,
+                y: (index as f64).sin(),
+            });
+        }
+
+        let output = fpcs.points_since(f64::NEG_INFINITY);
+        assert!(output.len() > 10);
+        assert!(output.iter().all(|point| point.y.is_finite()));
+        assert!(output.last().unwrap().x > 1.5);
     }
 
     #[test]
